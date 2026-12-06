@@ -147,7 +147,7 @@ Create the `email-events` queue bound in `wrangler.local.jsonc`:
 npx wrangler queues create email-events
 ```
 
-After enabling Email Sending below, subscribe `email-events` to Cloudflare Email Sending delivery lifecycle events (`cf.email.sending.message.bounced` and `cf.email.sending.message.complained`) for `mail.example.com` in the Cloudflare Dashboard (**Email** → **Email Service / Sending** → **Event Notifications** → select queue `email-events`).
+After enabling Email Sending in Step 5, you will subscribe `email-events` to bounce and complaint lifecycle events in Step 8.
 
 ### 5. Enable Email Routing, Email Sending & Verify `OWNER_EMAIL`
 
@@ -220,7 +220,18 @@ Point your zone apex Catch-All rule to the deployed `freelay` Worker in the Clou
 > **Why Send to Worker for Catch-All?**
 > Forwarding every address on `example.com` directly to the `freelay` Worker lets `freelay` enforce your active policy (`Off`, `Wildcard Rules`, or `Open Catch-All`), check `blocked_local_parts` tombstones, and route `ra_<token>` outbound replies dynamically from the Web UI in real time—without ever editing Cloudflare DNS or routing rules again. (Cloudflare Email Routing supports Catch-All rules on **zone apex domains** only, not subdomains.)
 
-Finally, subscribe `email-events` to Cloudflare Email Sending delivery lifecycle events (`cf.email.sending.message.bounced` and `cf.email.sending.message.complained`) for `example.com` in the Cloudflare Dashboard (**Email** → **Email Service / Sending** → **Event Notifications** → select queue `email-events`).
+Finally, subscribe `email-events` to Email Sending bounce and complaint events (`message.bounced`, `message.complained`) using Wrangler:
+
+```bash
+# Find your Zone ID first with: npx wrangler email routing list
+npx wrangler queues subscription create email-events \
+  --source email.sending \
+  --events message.bounced,message.complained \
+  --zone-id <your-zone-id> \
+  --domain example.com
+```
+
+Or in the Cloudflare Dashboard under **Queues** → **`email-events`** → **Event Subscriptions** → **Add subscription** (Source: **Email Sending (`email.sending`)**, Domain: `example.com`, Events: `message.bounced`, `message.complained`).
 
 ---
 
