@@ -30,7 +30,7 @@ Designed as a drop-in Apple Hide My Email replacement for a **Firefox + Android 
 ## Prerequisites
 
 1. **Cloudflare Workers Paid plan** (`$5/mo`) — required for extended Worker CPU limits, unmetered `env.EMAIL.send()` delivery to verified `OWNER_EMAIL`, 3,000 included external outbound emails/month, and 1,000,000 included Queue operations/month.
-2. **Custom domain on Cloudflare DNS** — onboarded for your alias domain (e.g., `mail.example.com`) and Worker HTTPS origin (e.g., `https://freelay.example.com`).
+2. **Custom domain on Cloudflare DNS** — onboarded for your zone apex alias domain (e.g., `example.com`, required for Cloudflare Email Routing's Catch-All rule) and Worker HTTPS origin (e.g., `https://freelay.example.com`).
 3. **Destination inbox (`OWNER_EMAIL`)** — e.g., `owner@gmail.com`, verified as a Cloudflare Email Routing destination address.
 4. **Node.js & Wrangler CLI** (`wrangler` `^4.171.0` installed as a dev dependency).
 
@@ -97,7 +97,7 @@ Update `"vars"` in **`wrangler.local.jsonc`** for your domain:
 
 | Variable | Description |
 | :--- | :--- |
-| `ALIAS_DOMAIN` | Domain used for aliases and reverse-aliases (e.g., `mail.example.com`). |
+| `ALIAS_DOMAIN` | Domain used for aliases and reverse-aliases. Must be a **zone apex domain** (e.g., `example.com`) for Cloudflare Email Routing's Catch-All → Worker rule (unless a subdomain is configured as its own Cloudflare zone); committed `wrangler.jsonc` uses `mail.example.com` as an offline test placeholder. |
 | `PUBLIC_BASE_URL` | HTTPS origin of the Worker (e.g., `https://freelay.example.com`). Required for RFC 8058 `List-Unsubscribe` URLs and HSTS/HTTPS origin checks. Must start with `https://`. |
 | `DEFAULT_CATCH_ALL_MODE` | Initial fallback policy before overridden in the Web UI (`"disabled"`, `"rules"`, or `"all"`). |
 | `ALIAS_PREFIX_MODE` | `"hostname"` prepends extracted site/app brand (e.g., `netflix.a8f3k2@...`); `"random"` generates 8 random characters. |
@@ -151,30 +151,29 @@ After enabling Email Sending below, subscribe `email-events` to Cloudflare Email
 
 ### 5. Enable Email Routing, Email Sending & Verify `OWNER_EMAIL`
 
-Enable Cloudflare Email Routing and Email Sending for your zone/subdomain, and register `OWNER_EMAIL` as a verified destination address:
+Enable Cloudflare Email Routing and Email Sending on your zone apex domain, and register `OWNER_EMAIL` as a verified destination address:
 
 ```bash
 # 1. Enable Email Routing on your Cloudflare zone
 npx wrangler email routing enable example.com
 
-# 2. Enable Email Sending on your alias domain or subdomain
-npx wrangler email sending enable mail.example.com
+# 2. Enable Email Sending on your alias apex domain
+npx wrangler email sending enable example.com
 
 # 3. Add and verify your destination address (check your inbox for the verification email)
 npx wrangler email routing addresses create owner@gmail.com
 ```
 
-**Set the Catch-All Routing Rule to Send to Worker (`freelay`):**
+### 6. Deploy the Worker
 
-In the Cloudflare Dashboard (**Email** → **Email Routing** → **Routing rules** → **Catch-all address**):
-- Set **Action** to **Send to a Worker**
-- Select **`freelay`**
-- Set status to **Active**
+Deploy `freelay` first so the Worker exists on Cloudflare before attaching secrets or binding the Email Routing Catch-All rule:
 
-> **Why Send to Worker for Catch-All?**
-> Forwarding every address on `mail.example.com` directly to the `freelay` Worker lets `freelay` enforce your active policy (`Off`, `Wildcard Rules`, or `Open Catch-All`), check `blocked_local_parts` tombstones, and route `ra_<token>` outbound replies dynamically from the Web UI in real time—without ever editing Cloudflare DNS or routing rules again.
+```bash
+npm run deploy:local
+# Equivalent to: npx wrangler deploy -c wrangler.local.jsonc
+```
 
-### 6. Set Worker Secrets
+### 7. Set Worker Secrets
 
 Generate independent high-entropy keys (minimum **32 characters** enforced at runtime; 32 bytes / 64 hex chars recommended):
 
@@ -192,7 +191,7 @@ npx wrangler secret put OWNER_EMAIL -c wrangler.local.jsonc
 # Enter: owner@gmail.com
 
 npx wrangler secret put OWNER_DISPLAY_NAME -c wrangler.local.jsonc
-# Enter: "" (leave empty to send outbound mail as bare alias@mail.example.com with zero personal name)
+# Enter: "" (leave empty to send outbound mail as bare alias@example.com with zero personal name)
 
 npx wrangler secret put OWNER_REDACT_NAMES -c wrangler.local.jsonc
 # Enter comma-separated names to scrub from quoted Gmail replies, e.g.: Jane Doe,Jane
@@ -207,26 +206,42 @@ npx wrangler secret put BITWARDEN_API_KEY -c wrangler.local.jsonc
 npx wrangler secret put HMAC_SECRET -c wrangler.local.jsonc
 ```
 
-### 7. Deploy
+*(Tip: You can also upload all secrets atomically from a temporary `chmod 600` JSON file via `npx wrangler secret bulk <file> -c wrangler.local.jsonc` and delete the file immediately afterward.)*
+
+### 8. Bind Catch-All Email Routing Rule to `freelay` & Subscribe Bounce Events
+
+Point your zone apex Catch-All rule to the deployed `freelay` Worker via CLI:
 
 ```bash
-npm run deploy:local
-# Equivalent to: npx wrangler deploy -c wrangler.local.jsonc
+npx wrangler email routing rules update example.com catch-all \
+  --action-type worker \
+  --action-value freelay \
+  --enabled
 ```
+
+Or in the Cloudflare Dashboard (**Email** → **Email Routing** → **Routing rules** → **Catch-all address**):
+- Set **Action** to **Send to a Worker**
+- Select **`freelay`**
+- Set status to **Active**
+
+> **Why Send to Worker for Catch-All?**
+> Forwarding every address on `example.com` directly to the `freelay` Worker lets `freelay` enforce your active policy (`Off`, `Wildcard Rules`, or `Open Catch-All`), check `blocked_local_parts` tombstones, and route `ra_<token>` outbound replies dynamically from the Web UI in real time—without ever editing Cloudflare DNS or routing rules again. (Cloudflare Email Routing supports Catch-All rules on **zone apex domains** only, not subdomains.)
+
+Finally, subscribe `email-events` to Cloudflare Email Sending delivery lifecycle events (`cf.email.sending.message.bounced` and `cf.email.sending.message.complained`) for `example.com` in the Cloudflare Dashboard (**Email** → **Email Service / Sending** → **Event Notifications** → select queue `email-events`).
 
 ---
 
 ## Required DNS & DMARC Records
 
-When you run `wrangler email routing enable` and `wrangler email sending enable`, Cloudflare configures the required **MX**, **SPF (`TXT`)**, and **DKIM (`CNAME` / `TXT`)** records for `mail.example.com` (check **DNS** → **Records** in the Cloudflare Dashboard to confirm all Email Routing and Email Sending records show **Verified**).
+When you run `wrangler email routing enable` and `wrangler email sending enable`, Cloudflare configures the required **MX**, **SPF (`TXT`)**, and **DKIM (`CNAME` / `TXT`)** records for `example.com` (check **DNS** → **Records** in the Cloudflare Dashboard to confirm all Email Routing and Email Sending records show **Verified**).
 
-Add a strict **DMARC** `TXT` record at `_dmarc.mail.example.com` (or `_dmarc` if configuring your apex domain):
+Add a strict **DMARC** `TXT` record at `_dmarc` on your apex domain (e.g., `_dmarc.example.com`; use `_dmarc.<subdomain>` only if configuring a separate subdomain zone):
 
 | Type | Name | Content |
 | :--- | :--- | :--- |
-| `TXT` | `_dmarc.mail` *(for `mail.example.com`)* | `v=DMARC1; p=reject; adkim=s; aspf=r;` |
+| `TXT` | `_dmarc` *(apex domain, e.g., `example.com`)* | `v=DMARC1; p=reject; adkim=s; aspf=r;` |
 
-- `p=reject` instructs receivers to reject unauthenticated mail claiming `@mail.example.com`.
+- `p=reject` instructs receivers to reject unauthenticated mail claiming `@example.com`.
 - `adkim=s` enforces strict DKIM alignment with Cloudflare Email Sending's DKIM signature.
 - `aspf=r` allows relaxed SPF alignment.
 
