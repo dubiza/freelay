@@ -4,6 +4,8 @@ Self-hosted, single-tenant, zero-trust serverless email aliasing and bidirection
 
 Designed as a drop-in Apple Hide My Email replacement for a **Firefox + Android (Bitwarden + Gmail)** workflow.
 
+> **Looking for day-to-day usage instructions?** See the **[User Guide](./user-guide.md)** for plain-English walkthroughs covering Bitwarden, catch-all addresses, Gmail workflows, cold emails, muting vs. deleting, and troubleshooting.
+
 ---
 
 ## Architecture Overview
@@ -285,6 +287,8 @@ Recommended for both **Bitwarden Android** (supports `androidapp://` native app 
 ---
 
 ## Web Dashboard & Daily Usage
+
+For a complete step-by-step walkthrough of daily workflows—including Bitwarden setup, catch-all policies, Gmail search/reply/cold-email tips, `[freelay-notice]` banners, muting vs. deleting, and troubleshooting—read the **[User Guide (`user-guide.md`)](./user-guide.md)**.
 
 Open `https://freelay.example.com` (`GET /`) on your phone or desktop and sign in with `ADMIN_API_KEY` (sets an `HttpOnly; Secure; SameSite=Strict` `__Host-freelay_session` cookie valid for 30 days, protected by `AUTH_LIMITER`, same-origin CSRF checks, and server-side `session_epoch` revocation on `POST /logout`).
 
