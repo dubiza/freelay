@@ -219,7 +219,8 @@ export function buildClearSessionCookie(requestUrl: string): string {
  * Verifies same-origin CSRF invariants for browser-initiated state-mutating requests.
  *
  * Requires `Origin` host+protocol to match the request URL when present, or
- * `Sec-Fetch-Site: same-origin` when `Origin` is omitted.
+ * `Sec-Fetch-Site: same-origin` when `Origin` is omitted or literally `"null"`
+ * (which browsers emit on same-origin `<form method="POST">` under `Referrer-Policy: no-referrer`).
  */
 export function verifyCsrf(request: Request): boolean {
   let reqUrl: URL;
@@ -229,8 +230,15 @@ export function verifyCsrf(request: Request): boolean {
     return false;
   }
 
+  const secFetchSite =
+    request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase() ?? null;
   const originHeader = request.headers.get("Origin");
   if (originHeader !== null) {
+    // Browsers strip Origin to "null" for same-origin POST forms under Referrer-Policy: no-referrer;
+    // rely on unforgeable Fetch Metadata rather than weakening Referrer-Policy.
+    if (originHeader.trim().toLowerCase() === "null") {
+      return secFetchSite === "same-origin";
+    }
     try {
       const originUrl = new URL(originHeader);
       return (
@@ -241,13 +249,14 @@ export function verifyCsrf(request: Request): boolean {
     }
   }
 
-  return request.headers.get("Sec-Fetch-Site") === "same-origin";
+  return secFetchSite === "same-origin";
 }
 
 /**
- * Detects cross-origin browser requests (`Origin` mismatch or non-same-origin `Sec-Fetch-Site`)
- * so unauthenticated endpoints like `POST /login` can reject cross-site attacks before consuming
- * the victim IP's `AUTH_LIMITER` quota.
+ * Detects cross-origin browser requests (`Origin` mismatch, `Origin: null` without
+ * `Sec-Fetch-Site: same-origin`, or non-same-origin `Sec-Fetch-Site`) so unauthenticated
+ * endpoints like `POST /login` can reject cross-site attacks before consuming the victim
+ * IP's `AUTH_LIMITER` quota.
  *
  * Non-browser API/CLI clients that omit both `Origin` and `Sec-Fetch-Site` are allowed through.
  */
@@ -259,8 +268,13 @@ export function isCrossOriginBrowserRequest(request: Request): boolean {
     return true;
   }
 
+  const secFetchSite =
+    request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase() ?? null;
   const originHeader = request.headers.get("Origin");
   if (originHeader !== null) {
+    if (originHeader.trim().toLowerCase() === "null") {
+      return secFetchSite !== "same-origin";
+    }
     try {
       const originUrl = new URL(originHeader);
       return (
@@ -271,10 +285,8 @@ export function isCrossOriginBrowserRequest(request: Request): boolean {
     }
   }
 
-  const secFetchSite = request.headers.get("Sec-Fetch-Site");
   if (secFetchSite !== null) {
-    const normalizedSite = secFetchSite.trim().toLowerCase();
-    return normalizedSite !== "same-origin" && normalizedSite !== "none";
+    return secFetchSite !== "same-origin" && secFetchSite !== "none";
   }
 
   return false;

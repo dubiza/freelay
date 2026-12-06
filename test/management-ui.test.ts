@@ -172,6 +172,101 @@ describe("Management API, sessions, CSRF, CSP/XSS & Web UI", () => {
     expect(secFetchPatch.status).toBe(200);
   });
 
+  it("handles Origin: null with Referrer-Policy: no-referrer via Sec-Fetch-Site: same-origin", async () => {
+    // 1. Form POST /login with Origin: null + Sec-Fetch-Site: same-origin succeeds
+    const loginRes = await exports.default.fetch(`${BASE_URL}/login`, {
+      method: "POST",
+      redirect: "manual",
+      headers: {
+        Origin: "null",
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "CF-Connecting-IP": "203.0.113.80",
+      },
+      body: new URLSearchParams({ api_key: env.ADMIN_API_KEY }).toString(),
+    });
+    expect(loginRes.status).toBe(303);
+    const cookie = (loginRes.headers.get("Set-Cookie") ?? "").split(";")[0];
+    expect(cookie.startsWith("__Host-freelay_session=")).toBe(true);
+
+    // 2. Cookie-authenticated POST /api/manage/aliases with Origin: null + Sec-Fetch-Site: same-origin succeeds
+    const createRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      method: "POST",
+      headers: {
+        Cookie: cookie,
+        Origin: "null",
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "203.0.113.81",
+      },
+      body: JSON.stringify({ local_part: "nulloriginok" }),
+    });
+    expect(createRes.status).toBe(201);
+
+    // 3. Reject Origin: null on cookie-authenticated mutations when Sec-Fetch-Site is cross-site, same-site, or missing
+    for (const [idx, secFetchSite] of (
+      ["cross-site", "same-site", null] as const
+    ).entries()) {
+      const headers: Record<string, string> = {
+        Cookie: cookie,
+        Origin: "null",
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": `203.0.113.${82 + idx}`,
+      };
+      if (secFetchSite !== null) {
+        headers["Sec-Fetch-Site"] = secFetchSite;
+      }
+      const blockedRes = await exports.default.fetch(
+        `${BASE_URL}/api/manage/aliases`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ local_part: `nulloriginbad${idx}` }),
+        },
+      );
+      expect(blockedRes.status).toBe(403);
+      expect(await blockedRes.json()).toEqual({ error: "CSRF validation failed" });
+    }
+
+    // 4. Reject Origin: null on POST /login when Sec-Fetch-Site is cross-site, same-site, none, or missing
+    for (const [idx, secFetchSite] of (
+      ["cross-site", "same-site", "none", null] as const
+    ).entries()) {
+      const headers: Record<string, string> = {
+        Origin: "null",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "CF-Connecting-IP": `203.0.113.${85 + idx}`,
+      };
+      if (secFetchSite !== null) {
+        headers["Sec-Fetch-Site"] = secFetchSite;
+      }
+      const blockedLogin = await exports.default.fetch(`${BASE_URL}/login`, {
+        method: "POST",
+        headers,
+        body: new URLSearchParams({ api_key: env.ADMIN_API_KEY }).toString(),
+      });
+      expect(blockedLogin.status).toBe(403);
+      expect(await blockedLogin.json()).toEqual({ error: "CSRF validation failed" });
+    }
+
+    // 5. Form POST /logout with Origin: null + Sec-Fetch-Site: same-origin succeeds and clears cookie
+    const logoutRes = await exports.default.fetch(`${BASE_URL}/logout`, {
+      method: "POST",
+      redirect: "manual",
+      headers: {
+        Cookie: cookie,
+        Origin: "null",
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "CF-Connecting-IP": "203.0.113.89",
+      },
+    });
+    expect(logoutRes.status).toBe(303);
+    const cleared = logoutRes.headers.get("Set-Cookie") ?? "";
+    expect(cleared).toContain("__Host-freelay_session=;");
+    expect(cleared).toContain("Max-Age=0");
+  });
+
   it("handles XSS payloads safely in note and recipient_name without HTML injection", async () => {
     const cookie = await loginAndGetCookie("203.0.113.17");
     const xssName = '<script>alert(1)</script><img src=x onerror="alert(2)">';

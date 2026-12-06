@@ -18,6 +18,7 @@ export default defineConfig(async () => {
             OWNER_REDACT_NAMES: "Alex Rivera,Alex",
             ADMIN_API_KEY: "test-admin-secret-key-0123456789abcdef",
             BITWARDEN_API_KEY: "test-bitwarden-create-only-key-012345",
+            HMAC_SECRET: "",
           },
         },
       }),
