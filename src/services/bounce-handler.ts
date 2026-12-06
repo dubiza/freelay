@@ -1,7 +1,7 @@
 import { isOwnerEmail, logStructured, normalizeEmailAddress, parseConfig } from "../config";
 import type { BounceQueueHandler } from "../types";
 import { CloudflareEmailSender } from "./cloudflare-sender";
-import { escapeHtml } from "./email-router";
+import { escapeHtml, sanitizeSubject } from "./email-router";
 
 const HANDLED_EVENT_TYPES = new Set([
   "cf.email.sending.message.bounced",
@@ -17,7 +17,9 @@ const HANDLED_EVENT_TYPES = new Set([
  */
 export const handleBounceQueue: BounceQueueHandler = async (batch, env, _ctx, sender) => {
   const config = parseConfig(env);
-  const activeSender = sender ?? new CloudflareEmailSender(env.EMAIL);
+  // Prefer OWNER_EMAIL_SENDER when configured because Flow C delivers strictly to OWNER_EMAIL.
+  const activeSender =
+    sender ?? new CloudflareEmailSender(env.OWNER_EMAIL_SENDER ?? env.EMAIL);
   const bounceAlertAddress = `bounce-alert@${config.aliasDomain}`;
 
   for (const msg of batch.messages) {
@@ -98,7 +100,7 @@ export const handleBounceQueue: BounceQueueHandler = async (batch, env, _ctx, se
       await activeSender.send({
         from: { email: bounceAlertAddress, name: "freelay Delivery Alert" },
         to: config.ownerEmail,
-        subject: `[Delivery Failed] ${recipient}`,
+        subject: sanitizeSubject(`[Delivery Failed] ${recipient}`),
         text,
         html,
         headers: {

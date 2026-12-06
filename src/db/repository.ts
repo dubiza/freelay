@@ -13,6 +13,7 @@ interface AliasRow {
   domain: string;
   email: string;
   enabled: number;
+  unsub_version: number;
   note: string;
   source_hostname: string;
   inbound_count: number;
@@ -44,6 +45,7 @@ interface JoinedReverseAliasRow {
   a_domain: string;
   a_email: string;
   a_enabled: number;
+  a_unsub_version: number;
   a_note: string;
   a_source_hostname: string;
   a_inbound_count: number;
@@ -281,6 +283,12 @@ export class FreelayRepository {
     if (patch.enabled !== undefined) {
       assignments.push("enabled = ?");
       values.push(patch.enabled ? 1 : 0);
+      if (patch.enabled === true) {
+        // Rotate unsub_version only on disabled -> enabled transitions so prior RFC 8058 links stop working.
+        assignments.push(
+          "unsub_version = CASE WHEN enabled = 0 THEN unsub_version + 1 ELSE unsub_version END",
+        );
+      }
     }
     if (patch.note !== undefined) {
       assignments.push("note = ?");
@@ -384,6 +392,7 @@ export class FreelayRepository {
           a.domain AS a_domain,
           a.email AS a_email,
           a.enabled AS a_enabled,
+          a.unsub_version AS a_unsub_version,
           a.note AS a_note,
           a.source_hostname AS a_source_hostname,
           a.inbound_count AS a_inbound_count,
@@ -417,6 +426,7 @@ export class FreelayRepository {
         domain: row.a_domain,
         email: row.a_email,
         enabled: row.a_enabled === 1,
+        unsub_version: Number(row.a_unsub_version ?? 1),
         note: row.a_note,
         source_hostname: row.a_source_hostname,
         inbound_count: Number(row.a_inbound_count),
@@ -432,12 +442,16 @@ export class FreelayRepository {
    */
   async listReverseAliasesForAlias(
     aliasId: string,
+    limit = 200,
   ): Promise<ReverseAliasRecord[]> {
+    const boundedLimit = Number.isFinite(limit)
+      ? Math.min(500, Math.max(1, Math.trunc(limit)))
+      : 200;
     const result = await this.db
       .prepare(
-        "SELECT * FROM reverse_aliases WHERE alias_id = ? ORDER BY COALESCE(last_used_at, created_at) DESC",
+        "SELECT * FROM reverse_aliases WHERE alias_id = ? ORDER BY COALESCE(last_used_at, created_at) DESC LIMIT ?",
       )
-      .bind(aliasId)
+      .bind(aliasId, boundedLimit)
       .all<ReverseAliasRow>();
 
     return result.results.map(mapReverseAliasRow);
@@ -536,13 +550,17 @@ export class FreelayRepository {
   }
 
   /**
-   * Lists all deleted-alias tombstones stored in `blocked_local_parts`.
+   * Lists deleted-alias tombstones stored in `blocked_local_parts` up to `limit`.
    */
-  async listBlockedLocalParts(): Promise<string[]> {
+  async listBlockedLocalParts(limit = 500): Promise<string[]> {
+    const boundedLimit = Number.isFinite(limit)
+      ? Math.min(1000, Math.max(1, Math.trunc(limit)))
+      : 500;
     const result = await this.db
       .prepare(
-        "SELECT local_part FROM blocked_local_parts ORDER BY blocked_at DESC, local_part ASC",
+        "SELECT local_part FROM blocked_local_parts ORDER BY blocked_at DESC, local_part ASC LIMIT ?",
       )
+      .bind(boundedLimit)
       .all<{ local_part: string }>();
     return result.results.map((row) => row.local_part);
   }
@@ -557,6 +575,39 @@ export class FreelayRepository {
       .bind(normalized)
       .run();
     return (result.meta.changes ?? 0) > 0;
+  }
+
+  /**
+   * Reads the current server-side `session_epoch` from D1 `settings`, defaulting to `1`.
+   */
+  async getSessionEpoch(): Promise<number> {
+    const row = await this.db
+      .prepare("SELECT value FROM settings WHERE key = 'session_epoch'")
+      .first<{ value: string }>();
+    if (!row) {
+      return 1;
+    }
+    const parsed = /^\d+$/.test(row.value)
+      ? Number.parseInt(row.value, 10)
+      : Number.NaN;
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : 1;
+  }
+
+  /**
+   * Atomically increments `session_epoch` in D1 `settings` so all previously issued session
+   * cookies are invalidated immediately upon logout.
+   */
+  async incrementSessionEpoch(): Promise<number> {
+    await this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at)
+         VALUES ('session_epoch', '2', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT(key) DO UPDATE SET
+           value = CAST(MAX(1, CAST(settings.value AS INTEGER)) + 1 AS TEXT),
+           updated_at = excluded.updated_at`,
+      )
+      .run();
+    return this.getSessionEpoch();
   }
 
   /**
@@ -697,7 +748,7 @@ export class FreelayRepository {
       "SELECT * FROM catch_all_rules ORDER BY created_at DESC",
     );
     const blockedStmt = this.db.prepare(
-      "SELECT local_part FROM blocked_local_parts ORDER BY blocked_at DESC, local_part ASC",
+      "SELECT local_part FROM blocked_local_parts ORDER BY blocked_at DESC, local_part ASC LIMIT 500",
     );
 
     const [modeRes, rulesRes, blockedRes] = await this.db.batch([
@@ -725,6 +776,7 @@ function mapAliasRow(row: AliasRow): AliasRecord {
     domain: row.domain,
     email: row.email,
     enabled: row.enabled === 1,
+    unsub_version: Number(row.unsub_version ?? 1),
     note: row.note,
     source_hostname: row.source_hostname,
     inbound_count: Number(row.inbound_count),

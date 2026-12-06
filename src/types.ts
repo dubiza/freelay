@@ -15,10 +15,14 @@ declare global {
       OWNER_DISPLAY_NAME?: string;
       /** Optional comma-separated names scrubbed from quoted outbound replies. */
       OWNER_REDACT_NAMES?: string;
-      /** Full-access secret for management APIs, Web UI sessions, and HMAC key derivation. */
+      /** Full-access secret for management APIs, Web UI sessions, and fallback HMAC key derivation. */
       ADMIN_API_KEY: string;
       /** Least-privilege secret restricted strictly to Bitwarden alias creation endpoints. */
       BITWARDEN_API_KEY: string;
+      /** Optional dedicated >=32-character secret for HKDF signing; defaults to `ADMIN_API_KEY`. */
+      HMAC_SECRET?: string;
+      /** Optional destination-restricted `send_email` binding for Flow A and Flow C owner delivery. */
+      OWNER_EMAIL_SENDER?: SendEmail;
     }
   }
 
@@ -61,6 +65,7 @@ export interface AliasRecord {
   domain: string;
   email: string;
   enabled: boolean;
+  unsub_version: number;
   note: string;
   source_hostname: string;
   inbound_count: number;
@@ -180,8 +185,10 @@ export interface AuthHeaderResult {
   trusted: boolean;
   authservId: string | null;
   spf: string;
+  spfDomain: string | null;
   dkim: DkimAuthResult[];
   dmarc: string;
+  dmarcDomain: string | null;
 }
 
 /** Validated runtime configuration parsed from `Env`. */
@@ -196,4 +203,6 @@ export interface AppConfig {
   ownerRedactNames: string[];
   adminApiKey: string;
   bitwardenApiKey: string;
+  hmacSecret: string;
+  allowRawForwardFallback: boolean;
 }

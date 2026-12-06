@@ -2,6 +2,51 @@ import type { AliasPrefixMode, AppConfig, CatchAllMode } from "./types";
 
 const DEFAULT_MAX_PARSE_BYTES = 15_728_640;
 
+/** Minimum character length enforced on authentication and HMAC signing secrets. */
+export const MIN_SECRET_LENGTH = 32;
+
+/**
+ * Validates deployment secret invariants (minimum length and admin/Bitwarden key separation).
+ *
+ * Enforces >=32-character entropy floors and distinct scopes so compromised least-privilege
+ * Bitwarden tokens cannot mint admin sessions and weak secrets are rejected before comparison.
+ */
+export function validateSecretConfiguration(
+  env: Pick<Env, "ADMIN_API_KEY" | "BITWARDEN_API_KEY" | "HMAC_SECRET">,
+):
+  | { valid: true; adminKey: string; bitwardenKey: string; hmacSecret: string }
+  | { valid: false; reason: string } {
+  const adminKey = (env.ADMIN_API_KEY || "").trim();
+  const bitwardenKey = (env.BITWARDEN_API_KEY || "").trim();
+  const rawHmacSecret = (env.HMAC_SECRET || "").trim();
+
+  if (!adminKey || adminKey.length < MIN_SECRET_LENGTH) {
+    return { valid: false, reason: "ADMIN_API_KEY must be at least 32 characters" };
+  }
+  if (bitwardenKey && bitwardenKey.length < MIN_SECRET_LENGTH) {
+    return {
+      valid: false,
+      reason: "BITWARDEN_API_KEY must be at least 32 characters",
+    };
+  }
+  if (bitwardenKey && adminKey === bitwardenKey) {
+    return {
+      valid: false,
+      reason: "ADMIN_API_KEY and BITWARDEN_API_KEY must be distinct secrets",
+    };
+  }
+  if (rawHmacSecret && rawHmacSecret.length < MIN_SECRET_LENGTH) {
+    return { valid: false, reason: "HMAC_SECRET must be at least 32 characters" };
+  }
+
+  return {
+    valid: true,
+    adminKey,
+    bitwardenKey,
+    hmacSecret: rawHmacSecret || adminKey,
+  };
+}
+
 /**
  * Parses and validates Worker environment variables and secrets into a normalized `AppConfig`.
  *
@@ -47,6 +92,26 @@ export function parseConfig(env: Env): AppConfig {
     .filter((entry) => entry.length > 0)
     .sort((a, b) => b.length - a.length);
 
+  const adminApiKey = (env.ADMIN_API_KEY || "").trim();
+  const bitwardenApiKey = (env.BITWARDEN_API_KEY || "").trim();
+  const rawHmacSecret = (env.HMAC_SECRET || "").trim();
+
+  if (adminApiKey && adminApiKey.length < MIN_SECRET_LENGTH) {
+    throw new Error("ADMIN_API_KEY must be at least 32 characters");
+  }
+  if (bitwardenApiKey && bitwardenApiKey.length < MIN_SECRET_LENGTH) {
+    throw new Error("BITWARDEN_API_KEY must be at least 32 characters");
+  }
+  if (adminApiKey && bitwardenApiKey && adminApiKey === bitwardenApiKey) {
+    throw new Error("ADMIN_API_KEY and BITWARDEN_API_KEY must be distinct secrets");
+  }
+  if (rawHmacSecret && rawHmacSecret.length < MIN_SECRET_LENGTH) {
+    throw new Error("HMAC_SECRET must be at least 32 characters");
+  }
+
+  const rawFallback = (env.ALLOW_RAW_FORWARD_FALLBACK ?? "true").trim().toLowerCase();
+  const allowRawForwardFallback = rawFallback !== "false" && rawFallback !== "0";
+
   return {
     aliasDomain,
     publicBaseUrl: parsePublicBaseUrl(env.PUBLIC_BASE_URL),
@@ -56,8 +121,10 @@ export function parseConfig(env: Env): AppConfig {
     ownerEmail,
     ownerDisplayName: sanitizeHeaderDisplayName(env.OWNER_DISPLAY_NAME || ""),
     ownerRedactNames,
-    adminApiKey: (env.ADMIN_API_KEY || "").trim(),
-    bitwardenApiKey: (env.BITWARDEN_API_KEY || "").trim(),
+    adminApiKey,
+    bitwardenApiKey,
+    hmacSecret: rawHmacSecret || adminApiKey,
+    allowRawForwardFallback,
   };
 }
 
@@ -161,16 +228,20 @@ export function isOwnerEmail(candidate: string, ownerEmail: string): boolean {
 /**
  * Checks whether an address is a valid external target eligible for `reverse_aliases` creation.
  *
- * Blocks empty/null senders (`<>`), malformed addresses, the owner's own address, internal
- * `@ALIAS_DOMAIN` addresses, and automated daemon senders (`mailer-daemon@`, `postmaster@`)
- * to prevent internal routing loops and self-addressed reverse-aliases.
+ * Blocks empty/null senders (`<>`), control characters, oversized addresses, malformed domains,
+ * the owner's own address, internal `@ALIAS_DOMAIN` (or subdomain) addresses, and automated
+ * daemon/bounce senders to prevent internal routing loops and self-addressed reverse-aliases.
  */
 export function isRoutableExternalAddress(
   candidate: string,
   config: Pick<AppConfig, "ownerEmail" | "aliasDomain">,
 ): boolean {
   const normalized = normalizeEmailAddress(candidate);
-  if (!normalized || /\s/.test(normalized)) {
+  if (
+    !normalized ||
+    normalized.length > 254 ||
+    /[\x00-\x1f\x7f\s]/.test(normalized)
+  ) {
     return false;
   }
 
@@ -189,13 +260,35 @@ export function isRoutableExternalAddress(
 
   const aliasDomain = config.aliasDomain.trim().toLowerCase();
   const domain = normalized.slice(atIdx + 1);
-  if (domain === aliasDomain) {
+  if (domain === aliasDomain || domain.endsWith(`.${aliasDomain}`)) {
+    return false;
+  }
+
+  if (
+    !domain.includes(".") ||
+    !/^[a-z0-9.-]+$/.test(domain) ||
+    domain.startsWith(".") ||
+    domain.endsWith(".") ||
+    domain.includes("..")
+  ) {
+    return false;
+  }
+
+  const labels = domain.split(".");
+  if (
+    labels.some(
+      (label) =>
+        label.length === 0 || label.startsWith("-") || label.endsWith("-"),
+    )
+  ) {
     return false;
   }
 
   if (
     normalized.startsWith("mailer-daemon@") ||
-    normalized.startsWith("postmaster@")
+    normalized.startsWith("postmaster@") ||
+    normalized.startsWith("bounce-alert@") ||
+    normalized.startsWith("cf-bounce@")
   ) {
     return false;
   }
@@ -206,13 +299,15 @@ export function isRoutableExternalAddress(
 /**
  * Sanitizes an email display name for safe use in SMTP/MIME `From` or `Reply-To` headers.
  *
- * Strips CR/LF, angle brackets, and quotes to prevent header injection and display spoofing,
- * then collapses internal whitespace.
+ * Strips CR/LF, NUL bytes, angle brackets, and quotes to prevent header injection and display
+ * spoofing, collapses internal whitespace, and caps length to bound header size.
  */
-export function sanitizeHeaderDisplayName(raw: string): string {
+export function sanitizeHeaderDisplayName(raw: string, maxChars = 200): string {
   return raw
-    .replace(/[\r\n<>"]/g, " ")
+    .replace(/[\r\n\0<>"]/g, " ")
     .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxChars)
     .trim();
 }
 

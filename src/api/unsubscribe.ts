@@ -1,11 +1,21 @@
 import type { Hono } from "hono";
+import { MIN_SECRET_LENGTH } from "../config";
 import { FreelayRepository } from "../db/repository";
 import {
   generateCspNonce,
-  verifyUnsubscribeToken,
+  parseAndVerifyUnsubscribeToken,
 } from "../services/crypto";
 import { renderUnsubscribeHtml } from "../ui/dashboard";
-import { applyUiSecurityHeaders } from "./middleware";
+import { applyUiSecurityHeaders, checkAuthRateLimit } from "./middleware";
+
+/**
+ * Resolves the dedicated HMAC secret (or fallback admin key) if it satisfies the minimum length floor.
+ */
+function resolveUnsubscribeSecret(env: Env): string | null {
+  const hmacSecret =
+    (env.HMAC_SECRET || "").trim() || (env.ADMIN_API_KEY || "").trim();
+  return hmacSecret.length >= MIN_SECRET_LENGTH ? hmacSecret : null;
+}
 
 /**
  * Registers RFC 8058 1-click unsubscribe (`POST`) and link-scanner-safe confirmation (`GET`) routes.
@@ -14,19 +24,31 @@ export function registerUnsubscribeRoutes(app: Hono<{ Bindings: Env }>): void {
   // RFC 8058 one-click POST arrives server-to-server from mail providers without Origin/session cookies.
   app.post("/api/unsubscribe/:token", async (c) => {
     const token = c.req.param("token");
-    const adminKey = (c.env.ADMIN_API_KEY || "").trim();
-    const aliasId = adminKey
-      ? await verifyUnsubscribeToken(adminKey, token)
+    const hmacSecret = resolveUnsubscribeSecret(c.env);
+    const parsed = hmacSecret
+      ? await parseAndVerifyUnsubscribeToken(hmacSecret, token)
       : null;
 
-    if (!aliasId) {
+    if (!parsed) {
+      const rateLimited = await checkAuthRateLimit(c.req.raw, c.env);
+      if (rateLimited) {
+        return rateLimited;
+      }
       return c.json({ error: "Invalid unsubscribe token" }, 403);
     }
 
     const repo = new FreelayRepository(c.env.DB);
-    const alias = await repo.getAliasById(aliasId);
+    const alias = await repo.getAliasById(parsed.aliasId);
     if (!alias) {
       return c.json({ error: "Alias not found" }, 404);
+    }
+
+    if (alias.unsub_version !== parsed.version) {
+      const rateLimited = await checkAuthRateLimit(c.req.raw, c.env);
+      if (rateLimited) {
+        return rateLimited;
+      }
+      return c.json({ error: "Invalid unsubscribe token" }, 403);
     }
 
     if (alias.enabled) {
@@ -39,17 +61,22 @@ export function registerUnsubscribeRoutes(app: Hono<{ Bindings: Env }>): void {
   // GET never mutates state so email link-prefetchers/scanners cannot accidentally mute an alias.
   app.get("/api/unsubscribe/:token", async (c) => {
     const token = c.req.param("token");
-    const adminKey = (c.env.ADMIN_API_KEY || "").trim();
+    const hmacSecret = resolveUnsubscribeSecret(c.env);
     const nonce = generateCspNonce();
+    const isHttps = new URL(c.req.url).protocol === "https:";
     const headers = new Headers({
       "Content-Type": "text/html; charset=utf-8",
     });
-    applyUiSecurityHeaders(headers, nonce);
+    applyUiSecurityHeaders(headers, nonce, isHttps);
 
-    const aliasId = adminKey
-      ? await verifyUnsubscribeToken(adminKey, token)
+    const parsed = hmacSecret
+      ? await parseAndVerifyUnsubscribeToken(hmacSecret, token)
       : null;
-    if (!aliasId) {
+    if (!parsed) {
+      const rateLimited = await checkAuthRateLimit(c.req.raw, c.env);
+      if (rateLimited) {
+        return rateLimited;
+      }
       const htmlBody = renderUnsubscribeHtml({
         nonce,
         valid: false,
@@ -59,7 +86,7 @@ export function registerUnsubscribeRoutes(app: Hono<{ Bindings: Env }>): void {
     }
 
     const repo = new FreelayRepository(c.env.DB);
-    const alias = await repo.getAliasById(aliasId);
+    const alias = await repo.getAliasById(parsed.aliasId);
     if (!alias) {
       const htmlBody = renderUnsubscribeHtml({
         nonce,
@@ -67,6 +94,19 @@ export function registerUnsubscribeRoutes(app: Hono<{ Bindings: Env }>): void {
         errorMessage: "This alias no longer exists.",
       });
       return new Response(htmlBody, { status: 404, headers });
+    }
+
+    if (alias.unsub_version !== parsed.version) {
+      const rateLimited = await checkAuthRateLimit(c.req.raw, c.env);
+      if (rateLimited) {
+        return rateLimited;
+      }
+      const htmlBody = renderUnsubscribeHtml({
+        nonce,
+        valid: false,
+        errorMessage: "Invalid or expired unsubscribe link.",
+      });
+      return new Response(htmlBody, { status: 403, headers });
     }
 
     const htmlBody = renderUnsubscribeHtml({

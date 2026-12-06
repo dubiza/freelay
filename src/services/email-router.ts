@@ -1,4 +1,10 @@
-import PostalMime, { type Address, type Attachment, type Mailbox } from "postal-mime";
+import PostalMime, {
+  addressParser,
+  type Address,
+  type Attachment,
+  type Email,
+  type Mailbox,
+} from "postal-mime";
 import {
   canonicalizeGmailAddress,
   isOwnerEmail,
@@ -26,6 +32,21 @@ const DEFAULT_HEADER_BUDGET_BYTES = 16_384;
 const MAX_REFERENCES_IDS = 25;
 const MAX_CC_PRECREATE = 20;
 const MAX_FROM_DISPLAY_NAME_CHARS = 200;
+const MAX_OUTBOUND_HEADER_BYTES = 65_536;
+
+/** Maximum length for sanitized email subjects and clamped single-line headers (RFC 5322 line limit). */
+export const MAX_SUBJECT_CHARS = 998;
+
+/** Maximum number of MIME attachments forwarded by the relay per message. */
+export const MAX_ATTACHMENTS = 32;
+
+const SCRUBBABLE_ATTACHMENT_MIME_TYPES = new Set([
+  "text/calendar",
+  "application/ics",
+  "text/vcard",
+  "text/x-vcard",
+  "message/rfc822",
+]);
 
 const PROTECTED_HEADERS = new Set([
   "x-relay-processed",
@@ -35,6 +56,22 @@ const PROTECTED_HEADERS = new Set([
 ]);
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+/**
+ * Sanitizes an email subject line by stripping CR/LF/NUL bytes, collapsing whitespace,
+ * clamping to `MAX_SUBJECT_CHARS` (998 chars), and falling back to `"(No Subject)"`.
+ */
+export function sanitizeSubject(raw: string | undefined): string {
+  const cleaned = (raw ?? "")
+    .replace(/[\r\n\0]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) {
+    return "(No Subject)";
+  }
+  return cleaned.slice(0, MAX_SUBJECT_CHARS);
+}
 
 /**
  * Escapes HTML special characters so untrusted email metadata renders safely inside banners and alerts.
@@ -88,23 +125,24 @@ export function trimReferencesHeader(
 }
 
 /**
- * Constructs outbound relay headers while stripping internal `@mail.gmail.com` and
- * `@<ALIAS_DOMAIN>` Message-IDs and never copying `Received`, `DKIM-Signature`, `ARC-*`, or `X-Google-*`.
+ * Constructs outbound relay headers while stripping internal `@mail.gmail.com`, `@<ALIAS_DOMAIN>`,
+ * and `@<ownerDomain>` Message-IDs and never copying `Received`, `DKIM-Signature`, `ARC-*`, or `X-Google-*`.
  */
 export function scrubOutboundHeaders(opts: {
   inReplyTo?: string;
   references?: string;
   aliasDomain: string;
+  ownerDomain?: string | null;
 }): Record<string, string> {
   const headers: Record<string, string> = {
     "X-Relay-Processed": "outbound",
   };
 
   const externalInReplyToIds = extractMessageIds(opts.inReplyTo).filter(
-    (id) => !isInternalOrGmailMessageId(id, opts.aliasDomain),
+    (id) => !isInternalOrGmailMessageId(id, opts.aliasDomain, opts.ownerDomain),
   );
   const externalReferenceIds = extractMessageIds(opts.references).filter(
-    (id) => !isInternalOrGmailMessageId(id, opts.aliasDomain),
+    (id) => !isInternalOrGmailMessageId(id, opts.aliasDomain, opts.ownerDomain),
   );
 
   // Preserve an external In-Reply-To even when References collapses to empty; if In-Reply-To was
@@ -136,9 +174,10 @@ export function scrubOutboundHeaders(opts: {
 /**
  * Enforces Cloudflare Email Sending's combined custom header byte ceiling (`16,384` bytes).
  *
- * Protected headers (`X-Relay-Processed`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `In-Reply-To`)
- * are never dropped. Over-budget payloads trim oldest non-root IDs from `References` first, then
- * truncate or drop `X-Original-Cc`.
+ * `X-Relay-Processed` is never dropped. Protected headers (`List-Unsubscribe`,
+ * `List-Unsubscribe-Post`, `In-Reply-To`) are preserved across initial cleanup; over-budget
+ * payloads trim oldest non-root IDs from `References` first, then truncate or drop
+ * `X-Original-Cc`, then drop non-protected headers, and finally drop `In-Reply-To` if still over.
  */
 export function enforceHeaderBudget(
   headers: Record<string, string>,
@@ -194,6 +233,14 @@ export function enforceHeaderBudget(
     }
   }
 
+  // Final fallback: drop In-Reply-To while always preserving X-Relay-Processed.
+  if (measureHeadersBytes(result) > maxBytes) {
+    const inReplyToKey = findHeaderKey(result, "In-Reply-To");
+    if (inReplyToKey) {
+      delete result[inReplyToKey];
+    }
+  }
+
   return result;
 }
 
@@ -203,7 +250,6 @@ export function enforceHeaderBudget(
  */
 export const handleEmail: EmailRouteHandler = async (message, env, ctx, sender) => {
   const config = parseConfig(env);
-  const activeSender = sender ?? new CloudflareEmailSender(env.EMAIL);
 
   // Pre-stream loop guard: drop re-entrant messages immediately before touching `message.raw`.
   if (message.headers.get("X-Relay-Processed")) {
@@ -234,17 +280,22 @@ export const handleEmail: EmailRouteHandler = async (message, env, ctx, sender) 
   const repo = new FreelayRepository(env.DB);
 
   if (localPart.startsWith("ra_")) {
-    await handleOutboundFlow(message, localPart, config, repo, activeSender, ctx);
+    // Outbound Flow B always uses the unrestricted EMAIL binding to deliver to arbitrary external recipients.
+    const outboundSender = sender ?? new CloudflareEmailSender(env.EMAIL);
+    await handleOutboundFlow(message, localPart, config, repo, outboundSender, ctx);
     return;
   }
 
+  // Inbound Flow A targets OWNER_EMAIL exclusively, so prefer the destination-restricted binding when configured.
+  const inboundSender =
+    sender ?? new CloudflareEmailSender(env.OWNER_EMAIL_SENDER ?? env.EMAIL);
   await handleInboundFlow(
     message,
     recipientEmail,
     localPart,
     config,
     repo,
-    activeSender,
+    inboundSender,
     ctx,
   );
 };
@@ -255,7 +306,7 @@ async function handleInboundFlow(
   localPart: string,
   config: AppConfig,
   repo: FreelayRepository,
-  sender: EmailSender,
+  inboundSender: EmailSender,
   ctx: ExecutionContext,
 ): Promise<void> {
   let alias: AliasRecord | null = await repo.getAliasByEmail(recipientEmail);
@@ -309,45 +360,101 @@ async function handleInboundFlow(
     }
   }
 
-  // Pre-stream 15 MB size guard protects the Worker heap with a zero-loss forward fallback.
+  // Pre-stream 15 MB size guard protects the Worker heap with a safe raw-forward fallback.
   if (message.rawSize > config.maxParseBytes) {
     logStructured("warn", "inbound_size_limit_fallback", {
       aliasId: alias.id,
       rawSize: message.rawSize,
       maxParseBytes: config.maxParseBytes,
     });
-    await message.forward(
-      config.ownerEmail,
-      new Headers({
-        "X-Relay-Fallback": "size-limit",
-        "X-Relay-Alias": alias.email,
-      }),
-    );
-    ctx.waitUntil(
-      repo.incrementInbound(alias.id).catch((err) => {
-        logStructured("error", "inbound_stats_error", {
-          aliasId: alias.id,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }),
-    );
+    const forwarded = await forwardInboundFallback({
+      reason: "size-limit",
+      message,
+      alias,
+      config,
+      inboundSender,
+      ctx,
+    });
+    if (forwarded) {
+      ctx.waitUntil(
+        repo.incrementInbound(alias.id).catch((err) => {
+          logStructured("error", "inbound_stats_error", {
+            aliasId: alias.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }),
+      );
+    }
     return;
   }
 
-  // Single-pass MIME parse (`message.raw` can only be read once).
-  const rawBuffer = await new Response(message.raw).arrayBuffer();
+  // Single-pass bounded MIME parse (`message.raw` can only be read once).
+  const { bytes: rawBuffer, exceeded } = await readBoundedStream(
+    message.raw,
+    config.maxParseBytes,
+  );
+  if (exceeded) {
+    logStructured("warn", "inbound_stream_size_limit_fallback", {
+      aliasId: alias.id,
+      rawSize: message.rawSize,
+      maxParseBytes: config.maxParseBytes,
+    });
+    const forwarded = await forwardInboundFallback({
+      reason: "size-limit",
+      message,
+      alias,
+      config,
+      inboundSender,
+      ctx,
+    });
+    if (forwarded) {
+      ctx.waitUntil(
+        repo.incrementInbound(alias.id).catch((err) => {
+          logStructured("error", "inbound_stats_error", {
+            aliasId: alias.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }),
+      );
+    }
+    return;
+  }
+
   const parsed = await PostalMime.parse(rawBuffer);
 
-  const auth = parseTopAuthenticationResults(parsed.headers);
-  const isUnverifiedSender =
-    !auth.trusted ||
-    auth.dmarc === "fail" ||
-    (auth.spf !== "pass" && !auth.dkim.some((entry) => entry.result === "pass"));
-
-  const fromMailboxes = flattenAddresses(parsed.from);
+  const { fromHeaderCount, fromMailboxes } = extractFromHeadersAndMailboxes(parsed);
   const primaryFrom = fromMailboxes[0];
   const rawFromAddr = normalizeEmailAddress(primaryFrom?.address || message.from || "");
   const fromAddress = rawFromAddr === "<>" ? "" : rawFromAddr;
+
+  const auth = parseTopAuthenticationResults(parsed.headers);
+  const fromDomain = extractDomainFromEmail(fromAddress);
+  const envelopeFromDomain = extractDomainFromEmail(message.from);
+  const effectiveSpfDomain = auth.spfDomain || envelopeFromDomain;
+  const hasAlignedDkimPass =
+    Boolean(fromDomain) &&
+    auth.dkim.some(
+      (entry) => entry.result === "pass" && isDomainAligned(entry.domain, fromDomain),
+    );
+  const hasAlignedSpfPass =
+    Boolean(fromDomain) &&
+    auth.spf === "pass" &&
+    Boolean(effectiveSpfDomain) &&
+    isDomainAligned(effectiveSpfDomain, fromDomain);
+  const hasValidDmarcPass =
+    auth.dmarc === "pass" &&
+    (!auth.dmarcDomain || isDomainAligned(auth.dmarcDomain, fromDomain)) &&
+    (hasAlignedDkimPass || hasAlignedSpfPass);
+  const hasAlignedDmarcNone =
+    auth.dmarc === "none" && (hasAlignedDkimPass || hasAlignedSpfPass);
+
+  // Require alignment against the visible From domain so third-party dmarc=none/pass cannot pass silently.
+  const isUnverifiedSender =
+    !auth.trusted ||
+    fromHeaderCount !== 1 ||
+    fromMailboxes.length !== 1 ||
+    !fromDomain ||
+    !(hasValidDmarcPass || hasAlignedDmarcNone);
 
   const replyToMailboxes = flattenAddresses(parsed.replyTo);
   const rawReplyToAddr = normalizeEmailAddress(replyToMailboxes[0]?.address || "");
@@ -369,44 +476,46 @@ async function handleInboundFlow(
     reverseAliasEmail = `ra_${primaryReverse.token}@${config.aliasDomain}`;
   }
 
-  // Flatten nested group addresses across Cc and To, deduplicate, and pre-create up to 20 reverse-aliases.
-  const candidateRecipients = [
-    ...flattenAddresses(parsed.cc),
-    ...flattenAddresses(parsed.to),
-  ];
-  const seenCcEmails = new Set<string>();
-  const ccTargets: Array<{ email: string; name: string }> = [];
-
-  for (const mailbox of candidateRecipients) {
-    const normalized = normalizeEmailAddress(mailbox.address);
-    if (!normalized || normalized === replyTarget || seenCcEmails.has(normalized)) {
-      continue;
-    }
-    if (!isRoutableExternalAddress(normalized, config)) {
-      continue;
-    }
-    seenCcEmails.add(normalized);
-    ccTargets.push({
-      email: normalized,
-      name: sanitizeHeaderDisplayName(mailbox.name || ""),
-    });
-    if (ccTargets.length >= MAX_CC_PRECREATE) {
-      break;
-    }
-  }
-
+  // Only pre-create CC reverse-aliases for verified senders so unauthenticated mail cannot amplify D1 writes.
   const ccEntries: Array<{ originalEmail: string; reverseEmail: string }> = [];
-  for (const target of ccTargets) {
-    const ccReverse = await repo.upsertReverseAlias({
-      aliasId: alias.id,
-      recipientEmail: target.email,
-      recipientName: target.name,
-      tokenGenerator: generateReverseAliasToken,
-    });
-    ccEntries.push({
-      originalEmail: target.email,
-      reverseEmail: `ra_${ccReverse.token}@${config.aliasDomain}`,
-    });
+  if (!isUnverifiedSender) {
+    const candidateRecipients = [
+      ...flattenAddresses(parsed.cc),
+      ...flattenAddresses(parsed.to),
+    ];
+    const seenCcEmails = new Set<string>();
+    const ccTargets: Array<{ email: string; name: string }> = [];
+
+    for (const mailbox of candidateRecipients) {
+      const normalized = normalizeEmailAddress(mailbox.address);
+      if (!normalized || normalized === replyTarget || seenCcEmails.has(normalized)) {
+        continue;
+      }
+      if (!isRoutableExternalAddress(normalized, config)) {
+        continue;
+      }
+      seenCcEmails.add(normalized);
+      ccTargets.push({
+        email: normalized,
+        name: sanitizeHeaderDisplayName(mailbox.name || ""),
+      });
+      if (ccTargets.length >= MAX_CC_PRECREATE) {
+        break;
+      }
+    }
+
+    for (const target of ccTargets) {
+      const ccReverse = await repo.upsertReverseAlias({
+        aliasId: alias.id,
+        recipientEmail: target.email,
+        recipientName: target.name,
+        tokenGenerator: generateReverseAliasToken,
+      });
+      ccEntries.push({
+        originalEmail: target.email,
+        reverseEmail: `ra_${ccReverse.token}@${config.aliasDomain}`,
+      });
+    }
   }
 
   const formattedFromName = buildInboundDisplayName({
@@ -416,6 +525,8 @@ async function handleInboundFlow(
     aliasLocalPart: alias.local_part,
     isUnverifiedSender,
   });
+
+  const { attachments, omittedCount } = mapAttachments(parsed.attachments);
 
   const bannerNotes: string[] = [];
   if (isUnverifiedSender) {
@@ -430,6 +541,11 @@ async function handleInboundFlow(
       .join(", ");
     bannerNotes.push(`CC reverse-aliases: ${ccSummary}`);
   }
+  if (omittedCount > 0) {
+    bannerNotes.push(
+      `Note: ${omittedCount} additional attachment(s) omitted (32-attachment relay limit).`,
+    );
+  }
 
   let textBody = parsed.text;
   let htmlBody = parsed.html;
@@ -439,9 +555,9 @@ async function handleInboundFlow(
     textBody = textBody && textBody.length > 0 ? `${textBanner}\n\n${textBody}` : textBanner;
 
     if (htmlBody && htmlBody.length > 0) {
-      // Keep zero nested `<div>` elements inside the banner so Flow B's banner regex strips cleanly.
+      // Embed dual id/data attributes plus [freelay-notice] markers so Gmail attribute stripping never breaks Flow B removal.
       const htmlItems = bannerNotes.map((line) => escapeHtml(line)).join("<br>");
-      const htmlBanner = `<div data-freelay-banner="1" style="padding:10px 12px;margin:0 0 12px 0;border:1px solid #d97706;background:#fef3c7;color:#1f2937;font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.4"><strong>freelay notice:</strong><br>${htmlItems}</div>`;
+      const htmlBanner = `<div id="freelay-banner" data-freelay-banner="1" style="padding:10px 12px;margin:0 0 12px 0;border:1px solid #d97706;background:#fef3c7;color:#1f2937;font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.4"><strong>[freelay-notice]</strong><br>${htmlItems}<span style="display:none">[/freelay-notice]</span></div>`;
       htmlBody = `${htmlBanner}\n${htmlBody}`;
     }
   }
@@ -454,15 +570,20 @@ async function handleInboundFlow(
     "X-Relay-Processed": "inbound",
   };
 
-  if (config.publicBaseUrl && config.adminApiKey) {
-    const unsubToken = await signUnsubscribeToken(config.adminApiKey, alias.id);
+  if (config.publicBaseUrl && config.hmacSecret) {
+    const unsubToken = await signUnsubscribeToken(
+      config.hmacSecret,
+      alias.id,
+      alias.unsub_version,
+    );
     rawHeaders["List-Unsubscribe"] = `<${config.publicBaseUrl}/api/unsubscribe/${unsubToken}>`;
     rawHeaders["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click";
   }
 
-  const inReplyTo = (parsed.inReplyTo || parsed.messageId || "").trim();
-  if (inReplyTo) {
-    rawHeaders["In-Reply-To"] = inReplyTo;
+  const cleanInReplyTo =
+    extractMessageIds(parsed.inReplyTo)[0] ?? extractMessageIds(parsed.messageId)[0];
+  if (cleanInReplyTo) {
+    rawHeaders["In-Reply-To"] = cleanInReplyTo.slice(0, MAX_SUBJECT_CHARS);
   }
 
   const trimmedRefs = trimReferencesHeader(parsed.references, parsed.messageId, MAX_REFERENCES_IDS);
@@ -477,7 +598,6 @@ async function handleInboundFlow(
   }
 
   const headers = enforceHeaderBudget(rawHeaders, DEFAULT_HEADER_BUDGET_BYTES);
-  const attachments = mapAttachments(parsed.attachments);
 
   const sendPayload: SendEmailPayload = {
     from: {
@@ -485,7 +605,7 @@ async function handleInboundFlow(
       name: formattedFromName,
     },
     to: config.ownerEmail,
-    subject: parsed.subject || "(No Subject)",
+    subject: sanitizeSubject(parsed.subject),
     headers,
   };
 
@@ -502,20 +622,27 @@ async function handleInboundFlow(
     sendPayload.attachments = attachments;
   }
 
+  let delivered = false;
   try {
-    await sender.send(sendPayload);
+    await inboundSender.send(sendPayload);
+    delivered = true;
   } catch (err) {
     logStructured("warn", "inbound_send_fallback", {
       aliasId: alias.id,
       error: err instanceof Error ? err.message : String(err),
     });
-    await message.forward(
-      config.ownerEmail,
-      new Headers({
-        "X-Relay-Fallback": "send-error",
-        "X-Relay-Alias": alias.email,
-      }),
-    );
+    delivered = await forwardInboundFallback({
+      reason: "send-error",
+      message,
+      alias,
+      config,
+      inboundSender,
+      ctx,
+    });
+  }
+
+  if (!delivered) {
+    return;
   }
 
   // Isolate telemetry from delivery so a post-send D1 failure never causes duplicate forwarding.
@@ -529,12 +656,105 @@ async function handleInboundFlow(
   );
 }
 
+/**
+ * Safely forwards an unparsed inbound email when `EmailSender` fails or payload size exceeds
+ * `MAX_PARSE_BYTES`, respecting `ALLOW_RAW_FORWARD_FALLBACK` and `message.canBeForwarded`.
+ *
+ * On `size-limit` fallbacks, dispatches a separate security notice warning the owner not to
+ * reply or click unsubscribe links directly on the unrewritten message.
+ */
+async function forwardInboundFallback(opts: {
+  reason: "size-limit" | "send-error";
+  message: ForwardableEmailMessage;
+  alias: AliasRecord;
+  config: AppConfig;
+  inboundSender: EmailSender;
+  ctx: ExecutionContext;
+}): Promise<boolean> {
+  if (!opts.config.allowRawForwardFallback || !opts.message.canBeForwarded) {
+    logStructured("warn", "inbound_fallback_rejected", {
+      aliasId: opts.alias.id,
+      reason: opts.reason,
+      allowRawForwardFallback: opts.config.allowRawForwardFallback,
+      canBeForwarded: opts.message.canBeForwarded,
+    });
+    opts.message.setReject(
+      opts.reason === "size-limit"
+        ? "Message exceeds 15 MB relay limit"
+        : "Temporary relay delivery failure",
+    );
+    return false;
+  }
+
+  try {
+    await opts.message.forward(
+      opts.config.ownerEmail,
+      new Headers({
+        "X-Relay-Fallback": opts.reason,
+        "X-Relay-Alias": opts.alias.email,
+      }),
+    );
+  } catch (err) {
+    logStructured("error", "inbound_fallback_forward_failed", {
+      aliasId: opts.alias.id,
+      reason: opts.reason,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    opts.message.setReject("Temporary relay delivery failure");
+    return false;
+  }
+
+  if (opts.reason === "size-limit") {
+    const warningText = [
+      `A message exceeding the 15 MB parsing limit was forwarded directly to your inbox for alias ${opts.alias.email}.`,
+      "",
+      "Security warning: Because messages over 15 MB bypass reverse-alias (ra_) rewriting, do NOT click Reply or Unsubscribe directly on that forwarded email.",
+      "Replying directly would reveal your personal email address instead of your alias.",
+    ].join("\n");
+
+    const warningHtml = [
+      '<div style="font-family:system-ui,-apple-system,sans-serif;line-height:1.5;color:#111">',
+      "<p><strong>freelay Security Warning</strong></p>",
+      `<p>A message exceeding the 15 MB parsing limit was forwarded directly to your inbox for alias <strong>${escapeHtml(opts.alias.email)}</strong>.</p>`,
+      "<p><strong>Do NOT click Reply or Unsubscribe directly on that large forwarded message.</strong> Messages over 15 MB bypass <code>ra_</code> reverse-alias rewriting, so replying directly would expose your personal email address.</p>",
+      "</div>",
+    ].join("\n");
+
+    opts.ctx.waitUntil(
+      opts.inboundSender
+        .send({
+          from: {
+            email: `noreply@${opts.config.aliasDomain}`,
+            name: "freelay Security Warning",
+          },
+          to: opts.config.ownerEmail,
+          subject: sanitizeSubject(
+            `[freelay Security Warning] Large email forwarded directly to ${opts.alias.email}`,
+          ),
+          text: warningText,
+          html: warningHtml,
+          headers: {
+            "X-Relay-Processed": "inbound",
+          },
+        })
+        .catch((err) => {
+          logStructured("error", "inbound_size_warning_send_failed", {
+            aliasId: opts.alias.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }),
+    );
+  }
+
+  return true;
+}
+
 async function handleOutboundFlow(
   message: ForwardableEmailMessage,
   localPart: string,
   config: AppConfig,
   repo: FreelayRepository,
-  sender: EmailSender,
+  outboundSender: EmailSender,
   ctx: ExecutionContext,
 ): Promise<void> {
   if (!isOwnerEmail(message.from, config.ownerEmail)) {
@@ -546,6 +766,67 @@ async function handleOutboundFlow(
   }
 
   const token = localPart.slice(3);
+
+  // Verify cryptographic sender authenticity BEFORE checking token existence or rawSize limits
+  // so unauthenticated probes cannot enumerate valid ra_<token> addresses via error-message oracles.
+  if (message.rawSize > config.maxParseBytes) {
+    const headerBytes = await readBoundedHeaderBytes(
+      message.raw,
+      MAX_OUTBOUND_HEADER_BYTES,
+    );
+    const parsedHeaders = await PostalMime.parse(headerBytes);
+    if (!verifyOutboundSenderAuth(parsedHeaders, config)) {
+      logStructured("warn", "outbound_auth_verification_failed", {
+        oversize: true,
+      });
+      message.setReject("Unauthorized sender");
+      return;
+    }
+
+    if (!token || !(await repo.getReverseAliasByToken(token))) {
+      message.setReject("Invalid reverse alias");
+      return;
+    }
+
+    // Never fall back to `message.forward()` on Flow B; reject cleanly on size limit.
+    message.setReject("Message exceeds 15 MB relay limit");
+    return;
+  }
+
+  const { bytes: rawBuffer, exceeded } = await readBoundedStream(
+    message.raw,
+    config.maxParseBytes,
+  );
+  if (exceeded) {
+    const parsedHeaders = await PostalMime.parse(
+      rawBuffer.subarray(0, MAX_OUTBOUND_HEADER_BYTES),
+    );
+    if (!verifyOutboundSenderAuth(parsedHeaders, config)) {
+      logStructured("warn", "outbound_auth_verification_failed", {
+        oversize: true,
+      });
+      message.setReject("Unauthorized sender");
+      return;
+    }
+
+    if (!token || !(await repo.getReverseAliasByToken(token))) {
+      message.setReject("Invalid reverse alias");
+      return;
+    }
+
+    message.setReject("Message exceeds 15 MB relay limit");
+    return;
+  }
+
+  const parsed = await PostalMime.parse(rawBuffer);
+  if (!verifyOutboundSenderAuth(parsed, config)) {
+    logStructured("warn", "outbound_auth_verification_failed", {
+      oversize: false,
+    });
+    message.setReject("Unauthorized sender");
+    return;
+  }
+
   if (!token) {
     message.setReject("Invalid reverse alias");
     return;
@@ -558,75 +839,58 @@ async function handleOutboundFlow(
   }
 
   const { reverseAlias, alias } = lookup;
+  const ownerDomain = extractDomainFromEmail(config.ownerEmail);
 
-  // Never fall back to `message.forward()` on Flow B; reject cleanly on size limit.
-  if (message.rawSize > config.maxParseBytes) {
-    message.setReject("Message exceeds 15 MB relay limit");
-    return;
-  }
-
-  const rawBuffer = await new Response(message.raw).arrayBuffer();
-  const parsed = await PostalMime.parse(rawBuffer);
-
-  const fromMailboxes = flattenAddresses(parsed.from);
-  const headerFrom = normalizeEmailAddress(fromMailboxes[0]?.address || "");
-  if (!headerFrom || !isOwnerEmail(headerFrom, config.ownerEmail)) {
-    logStructured("warn", "outbound_header_from_mismatch", {
-      aliasId: alias.id,
-    });
-    message.setReject("Unauthorized sender");
-    return;
-  }
-
-  const ownerAtIdx = config.ownerEmail.indexOf("@");
-  const ownerDomain = ownerAtIdx >= 0 ? config.ownerEmail.slice(ownerAtIdx + 1) : "";
-  const auth = parseTopAuthenticationResults(parsed.headers);
-  const hasAlignedDkimPass = auth.dkim.some(
-    (entry) => entry.result === "pass" && isDomainAligned(entry.domain, ownerDomain),
-  );
-
-  if (!auth.trusted || auth.dmarc !== "pass" || !hasAlignedDkimPass) {
-    logStructured("warn", "outbound_auth_verification_failed", {
-      aliasId: alias.id,
-      trusted: auth.trusted,
-      authservId: auth.authservId,
-      dmarc: auth.dmarc,
-      dkimCount: auth.dkim.length,
-    });
-    message.setReject("Unauthorized sender");
-    return;
+  const { attachments } = mapAttachments(parsed.attachments);
+  const decodedScrubbableAttachments = new Map<number, string>();
+  for (let i = 0; i < attachments.length; i++) {
+    const att = attachments[i];
+    const baseMime = att.type.split(";")[0].trim().toLowerCase();
+    if (SCRUBBABLE_ATTACHMENT_MIME_TYPES.has(baseMime)) {
+      const contentBytes = toUint8Array(att.content as ArrayBuffer | Uint8Array | string);
+      decodedScrubbableAttachments.set(i, textDecoder.decode(contentBytes));
+    }
   }
 
   const secondaryTokens = collectSecondaryReverseTokens(
-    [parsed.text, parsed.html],
+    [
+      parsed.subject,
+      parsed.text,
+      parsed.html,
+      ...decodedScrubbableAttachments.values(),
+    ],
     config.aliasDomain,
     reverseAlias.token,
   );
   const tokenMap =
     secondaryTokens.length > 0
       ? await repo.getReverseAliasesByTokens(secondaryTokens)
-      : new Map();
+      : new Map<string, { recipient_email: string }>();
+
+  const scrubCtx: OutboundScrubContext = {
+    config,
+    alias,
+    activeToken: reverseAlias.token,
+    activeRecipient: reverseAlias.recipient_email,
+    tokenMap,
+  };
+
+  for (const [idx, decodedText] of decodedScrubbableAttachments.entries()) {
+    const scrubbedAttachmentText = scrubOutboundTextBody(decodedText, scrubCtx);
+    attachments[idx] = {
+      ...attachments[idx],
+      content: textEncoder.encode(scrubbedAttachmentText),
+    };
+  }
 
   let scrubbedText =
     parsed.text !== undefined
-      ? scrubOutboundTextBody(parsed.text, {
-          config,
-          alias,
-          activeToken: reverseAlias.token,
-          activeRecipient: reverseAlias.recipient_email,
-          tokenMap,
-        })
+      ? scrubOutboundTextBody(parsed.text, scrubCtx)
       : undefined;
 
   let scrubbedHtml =
     parsed.html !== undefined
-      ? scrubOutboundHtmlBody(parsed.html, {
-          config,
-          alias,
-          activeToken: reverseAlias.token,
-          activeRecipient: reverseAlias.recipient_email,
-          tokenMap,
-        })
+      ? scrubOutboundHtmlBody(parsed.html, scrubCtx)
       : undefined;
 
   if (scrubbedText !== undefined && scrubbedText.trim().length === 0) {
@@ -639,23 +903,26 @@ async function handleOutboundFlow(
     scrubbedText = " ";
   }
 
+  const scrubbedSubject = sanitizeSubject(
+    scrubCommonOutboundContent(parsed.subject || "", scrubCtx, false),
+  );
+
   const headers = enforceHeaderBudget(
     scrubOutboundHeaders({
       inReplyTo: parsed.inReplyTo,
       references: parsed.references,
       aliasDomain: config.aliasDomain,
+      ownerDomain,
     }),
     DEFAULT_HEADER_BUDGET_BYTES,
   );
-
-  const attachments = mapAttachments(parsed.attachments);
 
   const sendPayload: SendEmailPayload = {
     from: config.ownerDisplayName
       ? { email: alias.email, name: config.ownerDisplayName }
       : alias.email,
     to: reverseAlias.recipient_email,
-    subject: parsed.subject || "(No Subject)",
+    subject: scrubbedSubject,
     headers,
   };
 
@@ -670,7 +937,7 @@ async function handleOutboundFlow(
   }
 
   try {
-    await sender.send(sendPayload);
+    await outboundSender.send(sendPayload);
   } catch (err) {
     logStructured("error", "outbound_send_failed", {
       aliasId: alias.id,
@@ -691,6 +958,51 @@ async function handleOutboundFlow(
       });
     }),
   );
+}
+
+/**
+ * Verifies cryptographic sender authenticity for outbound Flow B relays.
+ *
+ * Requires a single `From` header matching `OWNER_EMAIL`, a trusted `mx.cloudflare.net`
+ * `Authentication-Results` header with aligned `dmarc=pass`, and at least one aligned DKIM
+ * `pass` whose `header.i` (when carrying a local-part) also matches `OWNER_EMAIL`.
+ */
+function verifyOutboundSenderAuth(parsed: Email, config: AppConfig): boolean {
+  const { fromHeaderCount, fromMailboxes } = extractFromHeadersAndMailboxes(parsed);
+  if (fromHeaderCount !== 1 || fromMailboxes.length !== 1) {
+    return false;
+  }
+
+  const headerFrom = normalizeEmailAddress(fromMailboxes[0]?.address || "");
+  if (!headerFrom || !isOwnerEmail(headerFrom, config.ownerEmail)) {
+    return false;
+  }
+
+  const ownerDomain = extractDomainFromEmail(config.ownerEmail);
+  if (!ownerDomain) {
+    return false;
+  }
+
+  const auth = parseTopAuthenticationResults(parsed.headers);
+  if (!auth.trusted || auth.dmarc !== "pass") {
+    return false;
+  }
+  if (auth.dmarcDomain && !isDomainAligned(auth.dmarcDomain, ownerDomain)) {
+    return false;
+  }
+
+  return auth.dkim.some((entry) => {
+    if (entry.result !== "pass" || !isDomainAligned(entry.domain, ownerDomain)) {
+      return false;
+    }
+    if (entry.identity) {
+      const atIdx = entry.identity.indexOf("@");
+      if (atIdx > 0 && entry.identity.slice(0, atIdx).trim().length > 0) {
+        return isOwnerEmail(entry.identity, config.ownerEmail);
+      }
+    }
+    return true;
+  });
 }
 
 function buildInboundDisplayName(opts: {
@@ -720,6 +1032,24 @@ function buildInboundDisplayName(opts: {
   return `${prefix}${base}${replySuffix}`.slice(0, MAX_FROM_DISPLAY_NAME_CHARS).trim();
 }
 
+function extractFromHeadersAndMailboxes(parsed: Email): {
+  fromHeaderCount: number;
+  fromMailboxes: Mailbox[];
+} {
+  const fromHeaders = parsed.headers.filter((h) => h.key.toLowerCase() === "from");
+  // PostalMime's `parsed.from` keeps only the first mailbox; parse raw From headers directly
+  // so multi-mailbox `From: a@x, b@y` headers cannot bypass singularity enforcement.
+  const parsedMailboxes = fromHeaders.flatMap((h) =>
+    flattenAddresses(addressParser(h.value)),
+  );
+  const fromMailboxes =
+    parsedMailboxes.length > 0 ? parsedMailboxes : flattenAddresses(parsed.from);
+  return {
+    fromHeaderCount: fromHeaders.length,
+    fromMailboxes,
+  };
+}
+
 function flattenAddresses(input: Address | Address[] | undefined): Mailbox[] {
   if (!input) {
     return [];
@@ -742,14 +1072,20 @@ function flattenAddresses(input: Address | Address[] | undefined): Mailbox[] {
   return flattened;
 }
 
-function mapAttachments(attachments: Attachment[]): OutboundAttachment[] {
-  return attachments.map((att) => {
+function mapAttachments(attachments: Attachment[]): {
+  attachments: OutboundAttachment[];
+  omittedCount: number;
+} {
+  const capped = attachments.slice(0, MAX_ATTACHMENTS);
+  const omittedCount = Math.max(0, attachments.length - capped.length);
+
+  const mapped = capped.map((att) => {
     const cleanedCid = att.contentId?.replace(/^<|>$/g, "").trim();
     const wantsInline = att.disposition === "inline" || Boolean(cleanedCid);
     const disposition: "inline" | "attachment" =
       wantsInline && cleanedCid && cleanedCid.length > 0 ? "inline" : "attachment";
 
-    const mapped: OutboundAttachment = {
+    const entry: OutboundAttachment = {
       filename: att.filename || "attachment",
       content: toUint8Array(att.content),
       type: att.mimeType || "application/octet-stream",
@@ -757,19 +1093,24 @@ function mapAttachments(attachments: Attachment[]): OutboundAttachment[] {
     };
 
     if (disposition === "inline" && cleanedCid) {
-      mapped.contentId = cleanedCid;
+      entry.contentId = cleanedCid;
     }
 
-    return mapped;
+    return entry;
   });
+
+  return { attachments: mapped, omittedCount };
 }
 
-function toUint8Array(content: ArrayBuffer | Uint8Array | string): Uint8Array {
+function toUint8Array(content: ArrayBuffer | ArrayBufferView | string): Uint8Array {
   if (content instanceof Uint8Array) {
     return content;
   }
   if (content instanceof ArrayBuffer) {
     return new Uint8Array(content);
+  }
+  if (ArrayBuffer.isView(content)) {
+    return new Uint8Array(content.buffer, content.byteOffset, content.byteLength);
   }
   return textEncoder.encode(content);
 }
@@ -788,7 +1129,7 @@ function collectSecondaryReverseTokens(
   activeToken: string,
 ): string[] {
   const regex = new RegExp(
-    `(?<![a-z0-9._+-])ra_([a-z0-9]+)@${escapeRegExp(aliasDomain)}(?![a-z0-9-]|\\.[a-z0-9-])`,
+    `(?<![a-z0-9._+-])ra_([a-z0-9]+)(?:@|%40)${escapeRegExp(aliasDomain)}(?![a-z0-9-]|\\.[a-z0-9-])`,
     "gi",
   );
   const activeLower = activeToken.toLowerCase();
@@ -840,12 +1181,14 @@ function scrubOutboundHtmlBody(input: string, ctx: OutboundScrubContext): string
 }
 
 /**
- * Removes `<div data-freelay-banner="1">...</div>` blocks using balanced `<div>`/`</div>` depth
- * tracking so mail clients that wrap banner lines in nested `<div>` elements cannot leak warnings.
+ * Removes inbound freelay HTML notice banners using balanced `<div>`/`</div>` depth tracking.
+ *
+ * Matches `data-freelay-banner="1"`, `id="[m_*]freelay-banner"`, or `<div><strong>[freelay-notice]|freelay notice:</strong>`
+ * so banners are stripped cleanly even when Gmail strips `data-*` attributes or rewrites element IDs.
  */
 function stripFreelayHtmlBanners(input: string): string {
   const openBannerRegex =
-    /<div\b[^>]*\bdata-freelay-banner\s*=\s*(?:"1"|'1'|1)(?=[\s>])[^>]*>/gi;
+    /<div\b[^>]*?(?:(?<=\s)data-freelay-banner\s*=\s*(?:"1"|'1'|1)(?=[\s/>])[^>]*>|(?<=\s)id\s*=\s*(?:"(?:m_[^"]*)?freelay-banner"|'(?:m_[^']*)?freelay-banner'|(?:m_[^\s/>]*)?freelay-banner)(?=[\s/>])[^>]*>|(?=>\s*<strong>(?:\[freelay-notice\]|freelay notice:)<\/strong>)[^>]*>)/gi;
   const divTokenRegex = /<(?:(div)(?:\b[^>]*)?|\/(div)\s*)>/gi;
 
   let result = "";
@@ -896,7 +1239,8 @@ function stripFreelayHtmlBanners(input: string): string {
     cursor = scanPos;
   }
 
-  return result;
+  // Strip any residual `[freelay-notice]...[/freelay-notice]` blocks if a mail client unwrapped the outer `<div>`.
+  return result.replace(/\[freelay-notice\][\s\S]*?\[\/freelay-notice\]/gi, "");
 }
 
 function scrubCommonOutboundContent(
@@ -906,60 +1250,69 @@ function scrubCommonOutboundContent(
 ): string {
   let out = input;
 
-  // 1. Replace OWNER_EMAIL variants (including Gmail dots, +tags, googlemail.com, and mailto:).
-  out = out.replace(buildOwnerEmailRegex(ctx.config.ownerEmail), ctx.alias.email);
+  // 1. Replace OWNER_EMAIL variants (literal and percent-encoded, including Gmail dots/+tags/googlemail.com).
+  out = out.replace(
+    buildOwnerEmailRegex(ctx.config.ownerEmail),
+    (_full, atToken: string) => formatEmailWithMatchedAt(ctx.alias.email, atToken),
+  );
 
-  // 2. Scrub `ra_<token>@<ALIAS_DOMAIN>` addresses (active -> recipient, known secondary -> recipient, unknown -> alias).
+  // 2. Scrub `ra_<token>@<ALIAS_DOMAIN>` and `%40`-encoded forms (active -> recipient, secondary -> recipient, unknown -> alias).
   const raRegex = new RegExp(
-    `(?<![a-z0-9._+-])ra_([a-z0-9]+)@${escapeRegExp(ctx.config.aliasDomain)}(?![a-z0-9-]|\\.[a-z0-9-])`,
+    `(?<![a-z0-9._+-])ra_([a-z0-9]+)(@|%40)${escapeRegExp(ctx.config.aliasDomain)}(?![a-z0-9-]|\\.[a-z0-9-])`,
     "gi",
   );
   const activeLower = ctx.activeToken.toLowerCase();
-  out = out.replace(raRegex, (_full, rawToken: string) => {
+  out = out.replace(raRegex, (_full, rawToken: string, atToken: string) => {
     const tokLower = rawToken.toLowerCase();
     if (tokLower === activeLower) {
-      return ctx.activeRecipient;
+      return formatEmailWithMatchedAt(ctx.activeRecipient, atToken);
     }
     const mapped = ctx.tokenMap.get(tokLower);
-    return mapped ? mapped.recipient_email : ctx.alias.email;
+    const targetEmail = mapped ? mapped.recipient_email : ctx.alias.email;
+    return formatEmailWithMatchedAt(targetEmail, atToken);
   });
 
-  // 3. Scrub OWNER_REDACT_NAMES (already sorted longest-first in `parseConfig`), skipping email
+  // 3. Scrub OWNER_REDACT_NAMES (sorted longest-first in `parseConfig`), skipping email
   //    addresses so names matching alias/recipient local-parts (e.g. `alex.shop@...`) stay intact.
   if (ctx.config.ownerRedactNames.length > 0) {
     out = replaceOutsideEmails(out, (segment) => {
       let cleaned = segment;
       for (const name of ctx.config.ownerRedactNames) {
-        const escaped = escapeRegExp(name);
+        const namePattern = buildRedactNamePattern(name);
+        if (!namePattern) {
+          continue;
+        }
         if (isHtml) {
           const htmlQuoteRegex = new RegExp(
-            `(?<![a-z0-9_])(["']?)${escaped}\\1[ \\t]*(?=&lt;|<)`,
+            `(?<![a-z0-9_])(["']?)${namePattern}\\1[ \\t]*(?=&lt;|<)`,
             "gi",
           );
           cleaned = cleaned.replace(htmlQuoteRegex, "");
         } else {
           const textQuoteRegex = new RegExp(
-            `(?<![a-z0-9_])(["']?)${escaped}\\1[ \\t]*(?=<)`,
+            `(?<![a-z0-9_])(["']?)${namePattern}\\1[ \\t]*(?=<)`,
             "gi",
           );
           cleaned = cleaned.replace(textQuoteRegex, "");
         }
 
-        const standaloneRegex = new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, "gi");
+        const standaloneRegex = new RegExp(`(?<![a-z0-9_])${namePattern}(?![a-z0-9_])`, "gi");
         cleaned = cleaned.replace(standaloneRegex, "");
       }
       return cleaned;
     });
   }
 
-  // 4. Strip `[via ...]` markers and `via <alias.email>` / `via <alias.local_part>` attribution fragments.
+  // 4. Strip `[UNVERIFIED]`, `[Reply-To: ...]`, `[via ...]`, and `via <alias>` attribution fragments.
+  out = out.replace(/\[UNVERIFIED\]\s*/gi, "");
+  out = out.replace(/[ \t]*\[Reply-To:\s*[^\]\r\n]+\]/gi, "");
   out = out.replace(/[ \t]*\[via\s+[^\]\r\n]+\]/gi, "");
   out = out.replace(
     new RegExp(`[ \\t]*\\bvia\\s+${escapeRegExp(ctx.alias.email)}\\b`, "gi"),
     "",
   );
   out = out.replace(
-    new RegExp(`[ \\t]*\\bvia\\s+${escapeRegExp(ctx.alias.local_part)}(?=\\))`, "gi"),
+    new RegExp(`[ \\t]*\\bvia\\s+${escapeRegExp(ctx.alias.local_part)}(?![a-z0-9._+-]|@)`, "gi"),
     "",
   );
 
@@ -967,14 +1320,15 @@ function scrubCommonOutboundContent(
 }
 
 /**
- * Applies `transform` only to substrings outside email addresses (`local@domain` and `mailto:local@domain`)
- * so standalone name redaction never corrupts alias or recipient email addresses.
+ * Applies `transform` only to substrings outside literal and `%2B`/`%40`-encoded email addresses
+ * so standalone name redaction never corrupts alias or recipient email tokens.
  */
 function replaceOutsideEmails(
   input: string,
   transform: (segment: string) => string,
 ): string {
-  const emailTokenRegex = /(?:mailto:)?[a-z0-9._+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*/gi;
+  const emailTokenRegex =
+    /(?:mailto:)?(?:[a-z0-9._+-]|%2b)+(@|%40)[a-z0-9-]+(?:\.[a-z0-9-]+)*/gi;
   let result = "";
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -994,6 +1348,24 @@ function replaceOutsideEmails(
   return result;
 }
 
+function buildRedactNamePattern(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) {
+    return "";
+  }
+  const encodedWords = words.map((word) =>
+    word
+      .split(/['\u2019]/)
+      .map((part) => escapeRegExp(part))
+      .join("(?:'|\\u2019|&#39;|&#x27;|&apos;)"),
+  );
+  return encodedWords.join("(?:[ \\t\\r\\n>]|&nbsp;|&#160;)+");
+}
+
+function formatEmailWithMatchedAt(email: string, matchedAt: string): string {
+  return matchedAt.toLowerCase() === "%40" ? email.replace("@", "%40") : email;
+}
+
 function buildOwnerEmailRegex(ownerEmail: string): RegExp {
   const normalized = normalizeEmailAddress(ownerEmail);
   const atIdx = normalized.indexOf("@");
@@ -1008,15 +1380,124 @@ function buildOwnerEmailRegex(ownerEmail: string): RegExp {
       .map((ch) => escapeRegExp(ch))
       .join("\\.*");
     return new RegExp(
-      `(?<![a-z0-9._+-])${dottedLocal}(?:\\+[^@\\s<>"'&]*)?@(?:gmail|googlemail)\\.com(?![a-z0-9-]|\\.[a-z0-9-])`,
+      `(?<![a-z0-9._+-])${dottedLocal}(?:(?:\\+|%2b)(?:(?!%40)[^@\\s<>"'&])*)?(@|%40)(?:gmail|googlemail)\\.com(?![a-z0-9-]|\\.[a-z0-9-])`,
       "gi",
     );
   }
 
   return new RegExp(
-    `(?<![a-z0-9._+-])${escapeRegExp(local)}(?:\\+[^@\\s<>"'&]*)?@${escapeRegExp(domain)}(?![a-z0-9-]|\\.[a-z0-9-])`,
+    `(?<![a-z0-9._+-])${escapeRegExp(local)}(?:(?:\\+|%2b)(?:(?!%40)[^@\\s<>"'&])*)?(@|%40)${escapeRegExp(domain)}(?![a-z0-9-]|\\.[a-z0-9-])`,
     "gi",
   );
+}
+
+function extractDomainFromEmail(email: string | undefined | null): string | null {
+  const normalized = normalizeEmailAddress(email ?? "");
+  if (!normalized || normalized === "<>") {
+    return null;
+  }
+  const atIdx = normalized.indexOf("@");
+  if (
+    atIdx <= 0 ||
+    atIdx !== normalized.lastIndexOf("@") ||
+    atIdx === normalized.length - 1
+  ) {
+    return null;
+  }
+  const domain = normalized.slice(atIdx + 1).replace(/\.+$/, "");
+  return domain || null;
+}
+
+async function readBoundedHeaderBytes(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes = MAX_OUTBOUND_HEADER_BYTES,
+): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let prev1 = 0;
+  let prev2 = 0;
+  let prev3 = 0;
+
+  try {
+    while (totalBytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) {
+        break;
+      }
+
+      const remaining = maxBytes - totalBytes;
+      const candidate = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      let terminatorOffset = -1;
+
+      for (let i = 0; i < candidate.byteLength; i++) {
+        const b = candidate[i];
+        if (b === 10 && (prev1 === 10 || (prev1 === 13 && prev2 === 10 && prev3 === 13))) {
+          terminatorOffset = i + 1;
+          break;
+        }
+        prev3 = prev2;
+        prev2 = prev1;
+        prev1 = b;
+      }
+
+      const slice =
+        terminatorOffset >= 0 ? candidate.subarray(0, terminatorOffset) : candidate;
+      chunks.push(slice);
+      totalBytes += slice.byteLength;
+
+      if (terminatorOffset >= 0) {
+        break;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+
+  return concatUint8Arrays(chunks, totalBytes);
+}
+
+async function readBoundedStream(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<{ bytes: Uint8Array; exceeded: boolean }> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let exceeded = false;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || !value) {
+        break;
+      }
+      if (totalBytes + value.byteLength > maxBytes) {
+        exceeded = true;
+        break;
+      }
+      chunks.push(value);
+      totalBytes += value.byteLength;
+    }
+  } finally {
+    if (exceeded) {
+      await reader.cancel().catch(() => undefined);
+    } else {
+      reader.releaseLock();
+    }
+  }
+
+  return { bytes: concatUint8Arrays(chunks, totalBytes), exceeded };
+}
+
+function concatUint8Arrays(chunks: Uint8Array[], totalBytes: number): Uint8Array {
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
 }
 
 function extractMessageIds(raw: string | undefined): string[] {
@@ -1053,7 +1534,11 @@ function normalizeMessageId(raw: string): string | null {
   return `<${trimmed}>`;
 }
 
-function isInternalOrGmailMessageId(messageId: string, aliasDomain: string): boolean {
+function isInternalOrGmailMessageId(
+  messageId: string,
+  aliasDomain: string,
+  ownerDomain?: string | null,
+): boolean {
   const atIdx = messageId.lastIndexOf("@");
   if (atIdx < 0) {
     return false;
@@ -1063,7 +1548,11 @@ function isInternalOrGmailMessageId(messageId: string, aliasDomain: string): boo
     .replace(/>+$/, "")
     .trim()
     .toLowerCase();
-  return domain === "mail.gmail.com" || domain === aliasDomain.trim().toLowerCase();
+  return (
+    domain === "mail.gmail.com" ||
+    isDomainAligned(domain, aliasDomain) ||
+    (Boolean(ownerDomain) && isDomainAligned(domain, ownerDomain))
+  );
 }
 
 function measureHeadersBytes(headers: Record<string, string>): number {

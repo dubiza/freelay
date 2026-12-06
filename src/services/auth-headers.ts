@@ -117,8 +117,10 @@ export function parseTopAuthenticationResults(
     trusted: false,
     authservId: null,
     spf: "none",
+    spfDomain: null,
     dkim: [],
     dmarc: "none",
+    dmarcDomain: null,
   };
 
   const firstHeader = headers.find(
@@ -145,7 +147,9 @@ export function parseTopAuthenticationResults(
   }
 
   let spf = "none";
+  let spfDomain: string | null = null;
   let dmarc = "none";
+  let dmarcDomain: string | null = null;
   const dkim: DkimAuthResult[] = [];
 
   for (let i = 1; i < segments.length; i++) {
@@ -174,8 +178,48 @@ export function parseTopAuthenticationResults(
 
     if (method === "spf") {
       spf = result;
+      let mailfromDomain: string | null = null;
+      let heloDomain: string | null = null;
+
+      for (let j = 1; j < tokens.length; j++) {
+        const eqIdx = tokens[j].indexOf("=");
+        if (eqIdx <= 0) {
+          continue;
+        }
+        const propName = tokens[j].slice(0, eqIdx).toLowerCase();
+        const propVal = unquote(tokens[j].slice(eqIdx + 1)).toLowerCase();
+        if (!propVal || propVal === "<>") {
+          continue;
+        }
+        if (propName === "smtp.mailfrom") {
+          // RFC 8601 allows either a full address or bare domain; normalize to the domain for alignment checks.
+          const atIdx = propVal.lastIndexOf("@");
+          const rawDomain = atIdx >= 0 ? propVal.slice(atIdx + 1) : propVal;
+          mailfromDomain = normalizeDomain(rawDomain) || null;
+        } else if (propName === "smtp.helo") {
+          heloDomain = normalizeDomain(propVal) || null;
+        }
+      }
+
+      // Prefer smtp.mailfrom over smtp.helo because MAIL FROM is the primary DMARC SPF alignment identity.
+      spfDomain = mailfromDomain ?? heloDomain;
     } else if (method === "dmarc") {
       dmarc = result;
+
+      for (let j = 1; j < tokens.length; j++) {
+        const eqIdx = tokens[j].indexOf("=");
+        if (eqIdx <= 0) {
+          continue;
+        }
+        const propName = tokens[j].slice(0, eqIdx).toLowerCase();
+        const propVal = unquote(tokens[j].slice(eqIdx + 1)).toLowerCase();
+        if (!propVal) {
+          continue;
+        }
+        if (propName === "header.from") {
+          dmarcDomain = normalizeDomain(propVal) || null;
+        }
+      }
     } else if (method === "dkim") {
       let domain: string | null = null;
       let identity: string | null = null;
@@ -205,8 +249,10 @@ export function parseTopAuthenticationResults(
     trusted: true,
     authservId: authservToken,
     spf,
+    spfDomain,
     dkim,
     dmarc,
+    dmarcDomain,
   };
 }
 

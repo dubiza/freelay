@@ -6,6 +6,10 @@ const LOCAL_PART_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 const REJECTION_LIMIT = 256 - (256 % LOCAL_PART_ALPHABET.length);
 const DEFAULT_SESSION_TTL_SECONDS = 2_592_000; // 30 days
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+const JTI_HEX_REGEX = /^[0-9a-f]{16}$/;
+const HKDF_SALT = "freelay-hkdf-salt-v1";
+const SESSION_HKDF_INFO = "freelay-session-key-v2";
+const UNSUB_HKDF_INFO = "freelay-unsub-key-v2";
 
 /**
  * Compares two strings in constant time by hashing both with SHA-256 and calling
@@ -46,6 +50,57 @@ export async function hmacSha256Hex(secret: string, message: string): Promise<st
   const signature = await crypto.subtle.sign(
     "HMAC",
     key,
+    textEncoder.encode(message),
+  );
+
+  return bytesToHex(new Uint8Array(signature));
+}
+
+/**
+ * Derives an HKDF-SHA256 subkey scoped by `info` and signs `message` with HMAC-SHA256.
+ *
+ * Isolates cryptographic subkeys per purpose (`session` vs `unsubscribe`) so sharing a root
+ * `ADMIN_API_KEY` never exposes cross-protocol signature reuse.
+ */
+export async function hmacHkdfHex(
+  secret: string,
+  info: string,
+  message: string,
+): Promise<string> {
+  if (!secret) {
+    throw new Error("HMAC secret must not be empty");
+  }
+
+  const baseKey = await crypto.subtle.importKey(
+    "raw",
+    textEncoder.encode(secret),
+    "HKDF",
+    false,
+    ["deriveBits"],
+  );
+
+  const derivedBits = await crypto.subtle.deriveBits(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: textEncoder.encode(HKDF_SALT),
+      info: textEncoder.encode(info),
+    },
+    baseKey,
+    256,
+  );
+
+  const signingKey = await crypto.subtle.importKey(
+    "raw",
+    derivedBits,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    signingKey,
     textEncoder.encode(message),
   );
 
@@ -112,103 +167,179 @@ export function generateCspNonce(): string {
 }
 
 /**
- * Signs a domain-separated session cookie token (`freelay-session-v1:<expires_unix>`).
+ * Signs a versioned, epoch-bound session cookie token (`v2.<epoch>.<expiresAt>.<jti>.<sig>`)
+ * using an HKDF-SHA256 derived session key.
  */
 export async function signSessionToken(
-  adminKey: string,
+  secret: string,
   ttlSeconds = DEFAULT_SESSION_TTL_SECONDS,
-): Promise<{ token: string; expiresAt: number }> {
+  epoch = 1,
+): Promise<{ token: string; expiresAt: number; epoch: number }> {
   const ttl =
     Number.isFinite(ttlSeconds) && ttlSeconds > 0
       ? Math.floor(ttlSeconds)
       : DEFAULT_SESSION_TTL_SECONDS;
+  const normalizedEpoch =
+    Number.isSafeInteger(epoch) && epoch >= 1 ? epoch : 1;
   const expiresAt = Math.floor(Date.now() / 1000) + ttl;
-  const signature = await hmacSha256Hex(
-    adminKey,
-    `freelay-session-v1:${expiresAt}`,
+  const jtiBytes = new Uint8Array(8);
+  crypto.getRandomValues(jtiBytes);
+  const jti = bytesToHex(jtiBytes);
+
+  const sig = await hmacHkdfHex(
+    secret,
+    SESSION_HKDF_INFO,
+    `freelay-session-v2:${normalizedEpoch}:${expiresAt}:${jti}`,
   );
   return {
-    token: `${expiresAt}.${signature}`,
+    token: `v2.${normalizedEpoch}.${expiresAt}.${jti}.${sig}`,
     expiresAt,
+    epoch: normalizedEpoch,
   };
 }
 
 /**
- * Verifies a session cookie token's expiration and domain-separated HMAC-SHA256 signature.
+ * Verifies a `v2` session cookie token's format, expiration, HKDF-derived signature, and
+ * optional server-side `expectedEpoch` (revoking older cookies after logout).
  */
 export async function verifySessionToken(
-  adminKey: string,
+  secret: string,
   token: string,
-  nowSeconds = Math.floor(Date.now() / 1000),
+  opts?: { nowSeconds?: number; expectedEpoch?: number } | number,
 ): Promise<boolean> {
-  if (!adminKey || !token) {
+  if (!secret || !token) {
     return false;
   }
+
+  const normalizedOpts =
+    typeof opts === "number" ? { nowSeconds: opts } : (opts ?? {});
+  const nowSeconds = normalizedOpts.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const expectedEpoch = normalizedOpts.expectedEpoch;
 
   const parts = token.split(".");
-  if (parts.length !== 2) {
+  if (parts.length !== 5) {
     return false;
   }
 
-  const [expiresStr, providedSig] = parts;
-  if (!/^\d+$/.test(expiresStr) || !SHA256_HEX_REGEX.test(providedSig)) {
+  const [version, epochStr, expiresStr, jti, sig] = parts;
+  if (
+    version !== "v2" ||
+    !/^\d+$/.test(epochStr) ||
+    !/^\d+$/.test(expiresStr) ||
+    !JTI_HEX_REGEX.test(jti) ||
+    !SHA256_HEX_REGEX.test(sig)
+  ) {
     return false;
   }
 
+  const epoch = Number.parseInt(epochStr, 10);
   const expiresUnix = Number.parseInt(expiresStr, 10);
-  if (!Number.isSafeInteger(expiresUnix) || expiresUnix <= nowSeconds) {
+  if (
+    !Number.isSafeInteger(epoch) ||
+    epoch < 1 ||
+    !Number.isSafeInteger(expiresUnix) ||
+    expiresUnix <= nowSeconds
+  ) {
     return false;
   }
 
-  const expectedSig = await hmacSha256Hex(
-    adminKey,
-    `freelay-session-v1:${expiresStr}`,
+  const expectedSig = await hmacHkdfHex(
+    secret,
+    SESSION_HKDF_INFO,
+    `freelay-session-v2:${epochStr}:${expiresStr}:${jti}`,
   );
-  return constantTimeEqual(providedSig, expectedSig);
+  const signatureMatches = await constantTimeEqual(sig, expectedSig);
+  return (
+    signatureMatches &&
+    (expectedEpoch === undefined || epoch === expectedEpoch)
+  );
 }
 
 /**
- * Signs a domain-separated RFC 8058 one-click unsubscribe token (`freelay-unsub-v1:<alias_id>`).
+ * Signs a versioned RFC 8058 one-click unsubscribe token (`<aliasId>.<version>.<sig>`)
+ * using an HKDF-SHA256 derived unsubscribe key so re-enabling an alias invalidates old links.
  */
 export async function signUnsubscribeToken(
-  adminKey: string,
+  secret: string,
   aliasId: string,
+  unsubVersion = 1,
 ): Promise<string> {
   if (!aliasId) {
     throw new Error("aliasId must not be empty");
   }
-  const signature = await hmacSha256Hex(adminKey, `freelay-unsub-v1:${aliasId}`);
-  return `${aliasId}.${signature}`;
+  const ver =
+    Number.isSafeInteger(unsubVersion) && unsubVersion >= 1 ? unsubVersion : 1;
+  const sig = await hmacHkdfHex(
+    secret,
+    UNSUB_HKDF_INFO,
+    `freelay-unsub-v2:${aliasId}:${ver}`,
+  );
+  return `${aliasId}.${ver}.${sig}`;
 }
 
 /**
- * Verifies an RFC 8058 unsubscribe token and returns the embedded `aliasId`, or `null` if invalid.
+ * Parses and verifies a versioned RFC 8058 unsubscribe token (`<aliasId>.<version>.<sig>`),
+ * returning `{ aliasId, version }` or `null` if malformed or invalid.
+ */
+export async function parseAndVerifyUnsubscribeToken(
+  secret: string,
+  token: string,
+): Promise<{ aliasId: string; version: number } | null> {
+  if (!secret || !token) {
+    return null;
+  }
+
+  const lastDot = token.lastIndexOf(".");
+  if (lastDot <= 0) {
+    return null;
+  }
+  const secondLastDot = token.lastIndexOf(".", lastDot - 1);
+  if (secondLastDot <= 0) {
+    return null;
+  }
+
+  const aliasId = token.slice(0, secondLastDot);
+  const verStr = token.slice(secondLastDot + 1, lastDot);
+  const sig = token.slice(lastDot + 1);
+  if (
+    aliasId.length === 0 ||
+    !/^\d+$/.test(verStr) ||
+    !SHA256_HEX_REGEX.test(sig)
+  ) {
+    return null;
+  }
+
+  const version = Number.parseInt(verStr, 10);
+  if (!Number.isSafeInteger(version) || version < 1) {
+    return null;
+  }
+
+  const expectedSig = await hmacHkdfHex(
+    secret,
+    UNSUB_HKDF_INFO,
+    `freelay-unsub-v2:${aliasId}:${version}`,
+  );
+  const valid = await constantTimeEqual(sig, expectedSig);
+  return valid ? { aliasId, version } : null;
+}
+
+/**
+ * Verifies an RFC 8058 unsubscribe token (optionally enforcing `expectedVersion`) and returns
+ * the embedded `aliasId`, or `null` if invalid or superseded.
  */
 export async function verifyUnsubscribeToken(
-  adminKey: string,
+  secret: string,
   token: string,
+  expectedVersion?: number,
 ): Promise<string | null> {
-  if (!adminKey || !token) {
+  const parsed = await parseAndVerifyUnsubscribeToken(secret, token);
+  if (!parsed) {
     return null;
   }
-
-  const dotIdx = token.lastIndexOf(".");
-  if (dotIdx <= 0) {
+  if (expectedVersion !== undefined && parsed.version !== expectedVersion) {
     return null;
   }
-
-  const aliasId = token.slice(0, dotIdx);
-  const providedSig = token.slice(dotIdx + 1);
-  if (!aliasId || !SHA256_HEX_REGEX.test(providedSig)) {
-    return null;
-  }
-
-  const expectedSig = await hmacSha256Hex(
-    adminKey,
-    `freelay-unsub-v1:${aliasId}`,
-  );
-  const valid = await constantTimeEqual(providedSig, expectedSig);
-  return valid ? aliasId : null;
+  return parsed.aliasId;
 }
 
 function bytesToHex(bytes: Uint8Array): string {

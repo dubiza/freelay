@@ -186,12 +186,19 @@ describe("Flow B: Outbound reply & cold send (OWNER_EMAIL -> ra_<token> -> Exter
       expect(forwards).toEqual([]);
     }
 
-    // 3. Unknown ra_<token>
+    // 3. Authenticated owner targeting unknown ra_<token> -> Invalid reverse alias
     {
+      const rawMime = buildRawMimeMessage({
+        authResultsHeaders: validAuth,
+        from: "owner@gmail.com",
+        to: "ra_00000000000000000000000000000000@mail.example.com",
+        subject: "Hi",
+        textBody: "Body",
+      });
       const { message, rejectReasons, forwards } = createForwardableEmailMessage({
         from: "owner@gmail.com",
         to: "ra_00000000000000000000000000000000@mail.example.com",
-        rawMime: "Subject: Hi\r\n\r\nBody",
+        rawMime,
       });
       const mock = createMockEmailSender();
       const ctx = createExecutionContext();
@@ -202,12 +209,19 @@ describe("Flow B: Outbound reply & cold send (OWNER_EMAIL -> ra_<token> -> Exter
       expect(forwards).toEqual([]);
     }
 
-    // 4. >15 MB rawSize limit rejects cleanly without forwarding
+    // 4. Authenticated owner >15 MB rawSize limit rejects cleanly without forwarding
     {
+      const rawMime = buildRawMimeMessage({
+        authResultsHeaders: validAuth,
+        from: "owner@gmail.com",
+        to: reverseAliasEmail,
+        subject: "Too big",
+        textBody: "Body",
+      });
       const { message, rejectReasons, forwards } = createForwardableEmailMessage({
         from: "owner@gmail.com",
         to: reverseAliasEmail,
-        rawMime: "Subject: Too big\r\n\r\nBody",
+        rawMime,
         rawSize: 15_728_641,
       });
       const mock = createMockEmailSender();
@@ -217,6 +231,95 @@ describe("Flow B: Outbound reply & cold send (OWNER_EMAIL -> ra_<token> -> Exter
       expect(rejectReasons).toEqual(["Message exceeds 15 MB relay limit"]);
       expect(mock.sent).toHaveLength(0);
       expect(forwards).toEqual([]);
+    }
+
+    // 5. Zero-oracle: unauthenticated MAIL FROM: owner@gmail.com probes (unknown ra_, known ra_, >15 MB) all get "Unauthorized sender"
+    for (const probe of [
+      {
+        name: "unauthenticated unknown ra_",
+        to: "ra_00000000000000000000000000000000@mail.example.com",
+        rawSize: undefined,
+      },
+      {
+        name: "unauthenticated known ra_",
+        to: reverseAliasEmail,
+        rawSize: undefined,
+      },
+      {
+        name: "unauthenticated >15 MB known ra_",
+        to: reverseAliasEmail,
+        rawSize: 15_728_641,
+      },
+      {
+        name: "unauthenticated >15 MB unknown ra_",
+        to: "ra_00000000000000000000000000000000@mail.example.com",
+        rawSize: 15_728_641,
+      },
+    ]) {
+      const rawMime = buildRawMimeMessage({
+        authResultsHeaders: [],
+        from: "owner@gmail.com",
+        to: probe.to,
+        subject: "Probe",
+        textBody: "Body",
+      });
+      const { message, rejectReasons, forwards } = createForwardableEmailMessage({
+        from: "owner@gmail.com",
+        to: probe.to,
+        rawMime,
+        rawSize: probe.rawSize,
+      });
+      const mock = createMockEmailSender();
+      const ctx = createExecutionContext();
+      await handleEmail(message, env, ctx, mock.sender);
+      await waitOnExecutionContext(ctx);
+      expect(rejectReasons, probe.name).toEqual(["Unauthorized sender"]);
+      expect(mock.sent, probe.name).toHaveLength(0);
+      expect(forwards, probe.name).toEqual([]);
+    }
+
+    // 6. DKIM header.i with mismatched local-part (anotheruser@gmail.com) is rejected
+    {
+      const rawMime = buildGmailReplyFixture({
+        fromHeader: "owner@gmail.com",
+        reverseAliasEmail,
+        authResultsHeaders: [
+          "mx.cloudflare.net; spf=pass; dkim=pass header.d=gmail.com header.i=otheruser@gmail.com; dmarc=pass header.from=gmail.com",
+        ],
+        aliasEmail,
+      });
+      const { message, rejectReasons } = createForwardableEmailMessage({
+        from: "owner@gmail.com",
+        to: reverseAliasEmail,
+        rawMime,
+      });
+      const mock = createMockEmailSender();
+      const ctx = createExecutionContext();
+      await handleEmail(message, env, ctx, mock.sender);
+      await waitOnExecutionContext(ctx);
+      expect(rejectReasons).toEqual(["Unauthorized sender"]);
+      expect(mock.sent).toHaveLength(0);
+    }
+
+    // 7. Single-header multi-mailbox From (owner@gmail.com, attacker@evil.example) is rejected
+    {
+      const rawMime = buildGmailReplyFixture({
+        fromHeader: "owner@gmail.com, attacker@evil.example",
+        reverseAliasEmail,
+        authResultsHeaders: validAuth,
+        aliasEmail,
+      });
+      const { message, rejectReasons } = createForwardableEmailMessage({
+        from: "owner@gmail.com",
+        to: reverseAliasEmail,
+        rawMime,
+      });
+      const mock = createMockEmailSender();
+      const ctx = createExecutionContext();
+      await handleEmail(message, env, ctx, mock.sender);
+      await waitOnExecutionContext(ctx);
+      expect(rejectReasons).toEqual(["Unauthorized sender"]);
+      expect(mock.sent).toHaveLength(0);
     }
   });
 
@@ -396,5 +499,138 @@ describe("Flow B: Outbound reply & cold send (OWNER_EMAIL -> ra_<token> -> Exter
     expect(mock.sent).toHaveLength(1);
     expect(forwards).toEqual([]);
     expect(rejectReasons).toEqual(["Outbound relay delivery failed"]);
+  });
+
+  it("strips Gmail data-*-stripped banners and scrubs Subject, .ics attachments, %2B/%40 links, and wrapped OWNER_REDACT_NAMES", async () => {
+    const { aliasId, aliasEmail, reverseAliasEmail } = await setupAliasAndReverseAlias(
+      "alex.shop",
+      "calendar@partner.example",
+    );
+
+    const secondaryRaRes = await exports.default.fetch(`${BASE_URL}/api/manage/reverse-alias`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.ADMIN_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        alias_id: aliasId,
+        recipient_email: "guest@partner.example",
+      }),
+    });
+    expect(secondaryRaRes.status).toBe(200);
+    const { reverse_alias: secondaryRaEmail } = (await secondaryRaRes.json()) as {
+      reverse_alias: string;
+    };
+
+    const encodedReverseAlias = reverseAliasEmail.replace("@", "%40");
+    const encodedSecondaryRa = secondaryRaEmail.replace("@", "%40");
+    const encodedAlias = aliasEmail.replace("@", "%40");
+
+    const icsContent = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "BEGIN:VEVENT",
+      "SUMMARY:Sync with Alex Rivera",
+      "ORGANIZER;CN=Alex Rivera:mailto:o.w.n.e.r+cal@googlemail.com",
+      `ATTENDEE:mailto:${secondaryRaEmail}`,
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+
+    const textBody = [
+      "Confirmed!",
+      `Link: https://partner.example/rsvp?email=owner%2Btag%40gmail.com&ra=${encodedReverseAlias}&cc=${encodedSecondaryRa}`,
+      `Keep safe: ${encodedAlias}`,
+      "> On Sat, Dec 5, 2026 [UNVERIFIED] Alex",
+      "> Rivera [Reply-To: calendar@partner.example] wrote:",
+    ].join("\r\n");
+
+    const htmlBody = [
+      `<div id="m_98765freelay-banner" style="padding:10px"><div><strong>[freelay-notice]</strong><br>Warning: Leaked banner 1</div></div>`,
+      `<div style="padding:10px"><strong>freelay notice:</strong><br>Warning: Leaked banner 2</div>`,
+      `<p>Hi from Alex&nbsp;Rivera and Alex&#160;Rivera!</p>`,
+      `<p><a href="https://partner.example/u?e=o.w.n.e.r%2B1%40googlemail.com&amp;a=${encodedAlias}">Link</a></p>`,
+      `<p>Real content stays.</p>`,
+    ].join("\n");
+
+    const boundary = "ics-mixed-boundary-001";
+    const altBoundary = "ics-alt-boundary-002";
+    const rawMime = [
+      "Authentication-Results: mx.cloudflare.net; spf=pass; dkim=pass header.d=gmail.com; dmarc=pass header.from=gmail.com",
+      "From: Alex Rivera <owner@gmail.com>",
+      `To: ${reverseAliasEmail}`,
+      `Subject: Re: Meeting for Alex Rivera (owner+cal@gmail.com) via ${secondaryRaEmail}`,
+      "Message-ID: <custom-owner-msg@gmail.com>",
+      "MIME-Version: 1.0",
+      `Content-Type: multipart/mixed; boundary="${boundary}"`,
+      "",
+      `--${boundary}`,
+      `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+      "",
+      `--${altBoundary}`,
+      "Content-Type: text/plain; charset=UTF-8",
+      "",
+      textBody,
+      `--${altBoundary}`,
+      "Content-Type: text/html; charset=UTF-8",
+      "",
+      htmlBody,
+      `--${altBoundary}--`,
+      `--${boundary}`,
+      'Content-Type: text/calendar; charset=UTF-8; name="invite.ics"',
+      'Content-Disposition: attachment; filename="invite.ics"',
+      "",
+      icsContent,
+      `--${boundary}--`,
+      "",
+    ].join("\r\n");
+
+    const { message, rejectReasons } = createForwardableEmailMessage({
+      from: "owner@gmail.com",
+      to: reverseAliasEmail,
+      rawMime,
+    });
+    const mock = createMockEmailSender();
+    const ctx = createExecutionContext();
+
+    await handleEmail(message, env, ctx, mock.sender);
+    await waitOnExecutionContext(ctx);
+
+    expect(rejectReasons).toEqual([]);
+    expect(mock.sent).toHaveLength(1);
+    const sent = mock.sent[0];
+
+    // Subject scrubbed while preserving alias alex.shop@mail.example.com
+    expect(sent.subject).toBe(
+      `Re: Meeting for (${aliasEmail}) via guest@partner.example`,
+    );
+    expect(sent.subject).not.toMatch(/Alex Rivera|owner|ra_/i);
+
+    // Text scrubbed (%2B/%40, wrapped Alex\r\n> Rivera, [UNVERIFIED], [Reply-To:]) while preserving alex.shop%40mail.example.com
+    expect(sent.text).not.toMatch(/owner|o\.w\.n\.e\.r|googlemail|Alex Rivera|\[UNVERIFIED\]|\[Reply-To:|ra_/i);
+    expect(sent.text).not.toContain("Rivera");
+    expect(sent.text).toContain(`email=${encodedAlias}`);
+    expect(sent.text).toContain("ra=calendar%40partner.example");
+    expect(sent.text).toContain("cc=guest%40partner.example");
+    expect(sent.text).toContain(`Keep safe: ${encodedAlias}`);
+
+    // HTML scrubbed (id="m_...freelay-banner", bare <strong>freelay notice:</strong>, &nbsp;/&#160; names, %2B/%40)
+    expect(sent.html).not.toContain("Leaked banner 1");
+    expect(sent.html).not.toContain("Leaked banner 2");
+    expect(sent.html).not.toContain("[freelay-notice]");
+    expect(sent.html).not.toMatch(/Alex Rivera|Alex&nbsp;Rivera|Alex&#160;Rivera|owner|o\.w\.n\.e\.r|googlemail/i);
+    expect(sent.html).not.toContain("Rivera");
+    expect(sent.html).toContain(`e=${encodedAlias}`);
+    expect(sent.html).toContain(`a=${encodedAlias}`);
+    expect(sent.html).toContain("Real content stays.");
+
+    // .ics attachment scrubbed
+    expect(sent.attachments).toHaveLength(1);
+    const icsBytes = sent.attachments![0].content as Uint8Array;
+    const scrubbedIcs = new TextDecoder().decode(icsBytes);
+    expect(scrubbedIcs).not.toMatch(/Alex Rivera|owner|o\.w\.n\.e\.r|googlemail|ra_/i);
+    expect(scrubbedIcs).toContain(`mailto:${aliasEmail}`);
+    expect(scrubbedIcs).toContain("mailto:guest@partner.example");
   });
 });

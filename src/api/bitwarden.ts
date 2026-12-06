@@ -9,21 +9,33 @@ import {
 } from "../services/alias-generator";
 import { generateRandomLocalPart } from "../services/crypto";
 import type { AliasRecord } from "../types";
-import { applyBitwardenCorsHeaders, authenticateRequest } from "./middleware";
+import {
+  MAX_HTTP_BODY_BYTES,
+  PayloadTooLargeError,
+  applyBitwardenCorsHeaders,
+  authenticateRequest,
+  checkAliasCreateRateLimit,
+  readBoundedBodyText,
+} from "./middleware";
 
 const MAX_COLLISION_RETRIES = 5;
 const MAX_NOTE_LENGTH = 500;
 
 /**
- * Parses an optional JSON request body without failing on empty payloads or missing `Content-Type`.
+ * Parses an optional bounded JSON request body without failing on empty payloads or missing `Content-Type`.
+ *
+ * Re-throws `PayloadTooLargeError` so oversized requests fail explicitly with `413`.
  */
 async function readOptionalJsonBody(
   request: Request,
 ): Promise<Record<string, unknown>> {
   let raw: string;
   try {
-    raw = await request.text();
-  } catch {
+    raw = await readBoundedBodyText(request, MAX_HTTP_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      throw err;
+    }
     return {};
   }
 
@@ -91,9 +103,24 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
       return auth.response;
     }
 
+    const aliasLimited = await checkAliasCreateRateLimit(c.req.raw, c.env);
+    if (aliasLimited) {
+      return aliasLimited;
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = await readOptionalJsonBody(c.req.raw);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return c.json({ error: "Request body too large" }, 413);
+      }
+      throw err;
+    }
+
     const config = parseConfig(c.env);
     const repo = new FreelayRepository(c.env.DB);
-    const body = await readOptionalJsonBody(c.req.raw);
+    const isAdmin = auth.scope === "admin";
 
     const queryHostname = (c.req.query("hostname") ?? "").trim();
     const bodyHostname =
@@ -119,6 +146,11 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
         ? check.normalized
         : generateRandomLocalPart(8);
 
+      // Least-privilege Bitwarden keys must never resurrect or clear deleted-alias tombstones.
+      if (!isAdmin && (await repo.isLocalPartBlocked(localPart))) {
+        continue;
+      }
+
       try {
         created = await repo.createAlias({
           localPart,
@@ -126,7 +158,7 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
           note,
           sourceHostname: brand ?? "bitwarden",
           enabled: true,
-          clearTombstone: true,
+          clearTombstone: isAdmin,
         });
         break;
       } catch (err) {
@@ -158,9 +190,24 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
       return auth.response;
     }
 
+    const aliasLimited = await checkAliasCreateRateLimit(c.req.raw, c.env);
+    if (aliasLimited) {
+      return aliasLimited;
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = await readOptionalJsonBody(c.req.raw);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return c.json({ error: "Request body too large" }, 413);
+      }
+      throw err;
+    }
+
     const config = parseConfig(c.env);
     const repo = new FreelayRepository(c.env.DB);
-    const body = await readOptionalJsonBody(c.req.raw);
+    const isAdmin = auth.scope === "admin";
 
     const requestedDomain =
       typeof body.domain === "string" ? body.domain.trim().toLowerCase() : "";
@@ -195,6 +242,10 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
         return c.json({ error: check.reason }, 422);
       }
 
+      if (!isAdmin && (await repo.isLocalPartBlocked(check.normalized))) {
+        return c.json({ error: "Alias already exists" }, 409);
+      }
+
       try {
         created = await repo.createAlias({
           localPart: check.normalized,
@@ -202,7 +253,7 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
           note: description,
           sourceHostname: "bitwarden",
           enabled: true,
-          clearTombstone: true,
+          clearTombstone: isAdmin,
         });
       } catch (err) {
         if (err instanceof AliasConflictError) {
@@ -216,25 +267,36 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
         return c.json({ error: check.reason }, 422);
       }
 
-      try {
-        created = await repo.createAlias({
-          localPart: check.normalized,
-          domain: config.aliasDomain,
-          note: description,
-          sourceHostname: "bitwarden",
-          enabled: true,
-          clearTombstone: true,
-        });
-      } catch (err) {
-        if (!(err instanceof AliasConflictError)) {
-          throw err;
+      const isBlocked =
+        !isAdmin && (await repo.isLocalPartBlocked(check.normalized));
+      if (!isBlocked) {
+        try {
+          created = await repo.createAlias({
+            localPart: check.normalized,
+            domain: config.aliasDomain,
+            note: description,
+            sourceHostname: "bitwarden",
+            enabled: true,
+            clearTombstone: isAdmin,
+          });
+        } catch (err) {
+          if (!(err instanceof AliasConflictError)) {
+            throw err;
+          }
         }
-        // When format !== "custom" and requested local_part collides, disambiguate with a random suffix.
+      }
+
+      if (!created) {
+        // When format !== "custom" and requested local_part collides or is tombstoned for non-admin keys,
+        // disambiguate with a random suffix without clearing any deleted-alias tombstone.
         for (let attempt = 0; attempt < MAX_COLLISION_RETRIES; attempt += 1) {
           const suffixed = buildSuffixedLocalPart(
             check.normalized,
             config.aliasDomain,
           );
+          if (!isAdmin && (await repo.isLocalPartBlocked(suffixed))) {
+            continue;
+          }
           try {
             created = await repo.createAlias({
               localPart: suffixed,
@@ -242,7 +304,7 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
               note: description,
               sourceHostname: "bitwarden",
               enabled: true,
-              clearTombstone: true,
+              clearTombstone: isAdmin,
             });
             break;
           } catch (retryErr) {
@@ -266,6 +328,10 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
           ? check.normalized
           : generateRandomLocalPart(8);
 
+        if (!isAdmin && (await repo.isLocalPartBlocked(localPart))) {
+          continue;
+        }
+
         try {
           created = await repo.createAlias({
             localPart,
@@ -273,7 +339,7 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
             note: description,
             sourceHostname: brand ?? "bitwarden",
             enabled: true,
-            clearTombstone: true,
+            clearTombstone: isAdmin,
           });
           break;
         } catch (err) {

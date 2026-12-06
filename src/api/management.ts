@@ -1,8 +1,10 @@
 import type { Hono } from "hono";
 import {
   isRoutableExternalAddress,
+  logStructured,
   normalizeEmailAddress,
   parseConfig,
+  validateSecretConfiguration,
 } from "../config";
 import {
   AliasConflictError,
@@ -18,13 +20,19 @@ import {
   generateRandomLocalPart,
   generateReverseAliasToken,
   signSessionToken,
+  verifySessionToken,
 } from "../services/crypto";
 import type { AliasRecord, CatchAllMode } from "../types";
 import {
+  MAX_HTTP_BODY_BYTES,
+  PayloadTooLargeError,
   authenticateRequest,
   buildClearSessionCookie,
   buildSessionCookie,
   checkAuthRateLimit,
+  jsonError,
+  parseSessionCookie,
+  readBoundedBodyText,
   verifyCsrf,
 } from "./middleware";
 
@@ -32,24 +40,49 @@ const MAX_NOTE_LENGTH = 500;
 const MAX_RANDOM_ALIAS_RETRIES = 5;
 
 /**
- * Parses a strict JSON object body, returning `null` if malformed or non-object.
+ * Parses a strict bounded JSON object body, returning `null` if malformed or non-object.
+ *
+ * Re-throws `PayloadTooLargeError` so callers reject oversized bodies with `413`.
  */
 async function readJsonObject(
   request: Request,
 ): Promise<Record<string, unknown> | null> {
   try {
-    const parsed: unknown = await request.json();
+    const raw = await readBoundedBodyText(request, MAX_HTTP_BODY_BYTES);
+    const parsed: unknown = JSON.parse(raw);
     if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
     return null;
-  } catch {
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      throw err;
+    }
     return null;
   }
 }
 
 /**
- * Parses login/logout request format (`form` vs `json`) without failing on empty bodies.
+ * Parses a bounded JSON body and maps `PayloadTooLargeError` directly to a `413` response.
+ */
+async function tryReadJsonObject(
+  request: Request,
+): Promise<
+  | { ok: true; body: Record<string, unknown> | null }
+  | { ok: false; response: Response }
+> {
+  try {
+    return { ok: true, body: await readJsonObject(request) };
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return { ok: false, response: jsonError(413, "Request body too large") };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Parses bounded login request payloads (`form` vs `json`) without failing on empty bodies.
  */
 async function readAuthPayload(request: Request): Promise<{
   isForm: boolean;
@@ -62,7 +95,7 @@ async function readAuthPayload(request: Request): Promise<{
 
   if (isForm) {
     try {
-      const text = await request.text();
+      const text = await readBoundedBodyText(request, MAX_HTTP_BODY_BYTES);
       if (contentType.includes("application/x-www-form-urlencoded")) {
         const params = new URLSearchParams(text);
         return { isForm: true, apiKey: (params.get("api_key") ?? "").trim() };
@@ -78,7 +111,10 @@ async function readAuthPayload(request: Request): Promise<{
         isForm: true,
         apiKey: typeof value === "string" ? value.trim() : "",
       };
-    } catch {
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        throw err;
+      }
       return { isForm: true, apiKey: "" };
     }
   }
@@ -118,18 +154,37 @@ export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
       return rateLimited;
     }
 
-    const { isForm, apiKey } = await readAuthPayload(c.req.raw);
-    const adminKey = (c.env.ADMIN_API_KEY || "").trim();
-    const bitwardenKey = (c.env.BITWARDEN_API_KEY || "").trim();
+    const secretCheck = validateSecretConfiguration(c.env);
+    if (!secretCheck.valid) {
+      logStructured("error", "auth_misconfigured", {
+        reason: secretCheck.reason,
+        path: "/login",
+      });
+      return c.json({ error: "Server authentication misconfigured" }, 500);
+    }
 
-    if (!adminKey || !(await constantTimeEqual(apiKey, adminKey))) {
+    let isForm: boolean;
+    let apiKey: string;
+    try {
+      ({ isForm, apiKey } = await readAuthPayload(c.req.raw));
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return c.json({ error: "Request body too large" }, 413);
+      }
+      throw err;
+    }
+
+    const { adminKey, bitwardenKey, hmacSecret } = secretCheck;
+
+    if (!(await constantTimeEqual(apiKey, adminKey))) {
       if (bitwardenKey && (await constantTimeEqual(apiKey, bitwardenKey))) {
         return c.json({ error: "Insufficient key scope" }, 403);
       }
       return c.json({ error: "Unauthorized" }, 401);
     }
 
-    const { token } = await signSessionToken(adminKey);
+    const epoch = await new FreelayRepository(c.env.DB).getSessionEpoch();
+    const { token } = await signSessionToken(hmacSecret, undefined, epoch);
     const setCookie = buildSessionCookie(token, c.req.url);
 
     if (isForm) {
@@ -152,6 +207,27 @@ export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
   app.post("/logout", async (c) => {
     if (!verifyCsrf(c.req.raw)) {
       return c.json({ error: "CSRF validation failed" }, 403);
+    }
+
+    // Increment server-side session_epoch when logging out with a valid cookie so stolen tokens
+    // cannot be replayed after logout.
+    const sessionToken = parseSessionCookie(
+      c.req.header("Cookie") ?? null,
+      c.req.url,
+    );
+    if (sessionToken) {
+      const secretCheck = validateSecretConfiguration(c.env);
+      if (secretCheck.valid) {
+        const repo = new FreelayRepository(c.env.DB);
+        const expectedEpoch = await repo.getSessionEpoch();
+        if (
+          await verifySessionToken(secretCheck.hmacSecret, sessionToken, {
+            expectedEpoch,
+          })
+        ) {
+          await repo.incrementSessionEpoch();
+        }
+      }
     }
 
     const contentType = (c.req.header("Content-Type") || "").toLowerCase();
@@ -217,7 +293,11 @@ export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
       return auth.response;
     }
 
-    const body = await readJsonObject(c.req.raw);
+    const parsedBody = await tryReadJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return parsedBody.response;
+    }
+    const body = parsedBody.body;
     if (!body) {
       return c.json({ error: "Invalid JSON body" }, 422);
     }
@@ -300,7 +380,11 @@ export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
       return auth.response;
     }
 
-    const body = await readJsonObject(c.req.raw);
+    const parsedBody = await tryReadJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return parsedBody.response;
+    }
+    const body = parsedBody.body;
     if (!body) {
       return c.json({ error: "Invalid JSON body" }, 422);
     }
@@ -382,7 +466,11 @@ export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
       return auth.response;
     }
 
-    const body = await readJsonObject(c.req.raw);
+    const parsedBody = await tryReadJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return parsedBody.response;
+    }
+    const body = parsedBody.body;
     const mode = body?.mode;
     if (mode !== "disabled" && mode !== "rules" && mode !== "all") {
       return c.json(
@@ -404,7 +492,11 @@ export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
       return auth.response;
     }
 
-    const body = await readJsonObject(c.req.raw);
+    const parsedBody = await tryReadJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return parsedBody.response;
+    }
+    const body = parsedBody.body;
     if (!body || typeof body.pattern !== "string") {
       return c.json({ error: "pattern must be a string" }, 422);
     }
@@ -446,7 +538,11 @@ export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
       return auth.response;
     }
 
-    const body = await readJsonObject(c.req.raw);
+    const parsedBody = await tryReadJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return parsedBody.response;
+    }
+    const body = parsedBody.body;
     if (!body) {
       return c.json({ error: "Invalid JSON body" }, 422);
     }
@@ -536,7 +632,11 @@ export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
       return auth.response;
     }
 
-    const body = await readJsonObject(c.req.raw);
+    const parsedBody = await tryReadJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return parsedBody.response;
+    }
+    const body = parsedBody.body;
     if (
       !body ||
       typeof body.alias_id !== "string" ||

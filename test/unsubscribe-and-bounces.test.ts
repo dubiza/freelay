@@ -75,11 +75,14 @@ describe("RFC 8058 1-Click Unsubscribe & Bounce/Complaint Queue Handler", () => 
       const token = await signUnsubscribeToken(env.ADMIN_API_KEY, alias.id);
       const tampered = `${token.slice(0, -4)}dead`;
 
-      const badGet = await exports.default.fetch(`${BASE_URL}/api/unsubscribe/${tampered}`);
+      const badGet = await exports.default.fetch(`${BASE_URL}/api/unsubscribe/${tampered}`, {
+        headers: { "CF-Connecting-IP": "198.51.100.41" },
+      });
       expect(badGet.status).toBe(403);
 
       const badPost = await exports.default.fetch(`${BASE_URL}/api/unsubscribe/${tampered}`, {
         method: "POST",
+        headers: { "CF-Connecting-IP": "198.51.100.42" },
       });
       expect(badPost.status).toBe(403);
 
@@ -96,6 +99,65 @@ describe("RFC 8058 1-Click Unsubscribe & Bounce/Complaint Queue Handler", () => 
         method: "POST",
       });
       expect(missingPost.status).toBe(404);
+    });
+
+    it("rotates unsub_version when a muted alias is re-enabled and rejects old unsubscribe tokens with 403", async () => {
+      const alias = await createAlias("reenable-unsub");
+      const oldToken = await signUnsubscribeToken(env.ADMIN_API_KEY, alias.id, 1);
+
+      // Mute via RFC 8058 POST using version 1 token
+      const muteRes = await exports.default.fetch(`${BASE_URL}/api/unsubscribe/${oldToken}`, {
+        method: "POST",
+      });
+      expect(muteRes.status).toBe(200);
+
+      // Re-enable via management PATCH -> increments unsub_version from 1 to 2
+      const reenableRes = await exports.default.fetch(
+        `${BASE_URL}/api/manage/aliases/${alias.id}`,
+        {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${env.ADMIN_API_KEY}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ enabled: true }),
+        },
+      );
+      expect(reenableRes.status).toBe(200);
+      const { alias: reenabled } = (await reenableRes.json()) as {
+        alias: { enabled: boolean; unsub_version: number };
+      };
+      expect(reenabled.enabled).toBe(true);
+      expect(reenabled.unsub_version).toBe(2);
+
+      // Old v1 token is now rejected on both GET and POST without muting the re-enabled alias
+      const oldGet = await exports.default.fetch(`${BASE_URL}/api/unsubscribe/${oldToken}`, {
+        headers: { "CF-Connecting-IP": "198.51.100.43" },
+      });
+      expect(oldGet.status).toBe(403);
+
+      const oldPost = await exports.default.fetch(`${BASE_URL}/api/unsubscribe/${oldToken}`, {
+        method: "POST",
+        headers: { "CF-Connecting-IP": "198.51.100.44" },
+      });
+      expect(oldPost.status).toBe(403);
+
+      const rowAfterOldPost = await env.DB.prepare("SELECT enabled FROM aliases WHERE id = ?")
+        .bind(alias.id)
+        .first<{ enabled: number }>();
+      expect(rowAfterOldPost?.enabled).toBe(1);
+
+      // New token signed with unsub_version = 2 succeeds
+      const newToken = await signUnsubscribeToken(
+        env.ADMIN_API_KEY,
+        alias.id,
+        reenabled.unsub_version,
+      );
+      const newPost = await exports.default.fetch(`${BASE_URL}/api/unsubscribe/${newToken}`, {
+        method: "POST",
+      });
+      expect(newPost.status).toBe(200);
+      expect(await newPost.json()).toEqual({ ok: true, muted: true });
     });
   });
 

@@ -515,4 +515,137 @@ describe("Management API, sessions, CSRF, CSP/XSS & Web UI", () => {
     });
     expect(rateLimitedRes.status).toBe(429);
   });
+
+  it("redirects non-loopback HTTP GET/HEAD with 308, blocks non-loopback HTTP mutations with 403, and keeps loopback HTTP fallback", async () => {
+    // Non-loopback HTTP GET -> 308 redirect to HTTPS
+    const httpGet = await exports.default.fetch("http://freelay.example.com/login?next=1", {
+      method: "GET",
+      redirect: "manual",
+    });
+    expect(httpGet.status).toBe(308);
+    expect(httpGet.headers.get("Location")).toBe("https://freelay.example.com/login?next=1");
+    expect(httpGet.headers.get("Cache-Control")).toBe("no-store");
+
+    // Non-loopback HTTP POST -> 403 HTTPS is required
+    const httpPost = await exports.default.fetch("http://freelay.example.com/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ api_key: env.ADMIN_API_KEY }),
+    });
+    expect(httpPost.status).toBe(403);
+    expect(httpPost.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(httpPost.headers.get("Cache-Control")).toBe("no-store");
+
+    // Loopback http://localhost allows dev cookie fallback without Secure or HSTS
+    const localhostLogin = await exports.default.fetch("http://localhost:8787/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "203.0.113.20",
+      },
+      body: JSON.stringify({ api_key: env.ADMIN_API_KEY }),
+    });
+    expect(localhostLogin.status).toBe(200);
+    const localCookie = localhostLogin.headers.get("Set-Cookie") ?? "";
+    expect(localCookie).toContain("freelay_session=");
+    expect(localCookie).not.toContain("__Host-freelay_session=");
+    expect(localCookie).not.toContain("Secure");
+    expect(localhostLogin.headers.get("Strict-Transport-Security")).toBeNull();
+    expect(localhostLogin.headers.get("Cache-Control")).toBe("no-store");
+    expect(localhostLogin.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+    // HTTPS responses carry Strict-Transport-Security and anti-caching headers
+    const httpsHome = await exports.default.fetch(`${BASE_URL}/`);
+    expect(httpsHome.status).toBe(200);
+    expect(httpsHome.headers.get("Strict-Transport-Security")).toBe(
+      "max-age=63072000; includeSubDomains",
+    );
+  });
+
+  it("rejects >16 KB request bodies with 413 on /login and /api/manage/*", async () => {
+    const oversizedJson = JSON.stringify({ api_key: "a".repeat(17_000) });
+    const loginJson413 = await exports.default.fetch(`${BASE_URL}/login`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "203.0.113.21",
+      },
+      body: oversizedJson,
+    });
+    expect(loginJson413.status).toBe(413);
+
+    // Chunked stream without Content-Length must still trip the 16 KB ceiling
+    const chunkedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new TextEncoder().encode("x".repeat(6_000));
+        controller.enqueue(chunk);
+        controller.enqueue(chunk);
+        controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const loginStream413 = await exports.default.fetch(`${BASE_URL}/login`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "CF-Connecting-IP": "203.0.113.22",
+      },
+      body: chunkedStream,
+    });
+    expect(loginStream413.status).toBe(413);
+
+    const manage413 = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.ADMIN_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ local_part: "ok", note: "b".repeat(17_000) }),
+    });
+    expect(manage413.status).toBe(413);
+  });
+
+  it("revokes prior session cookies server-side on POST /logout via session_epoch while allowing immediate re-login", async () => {
+    const stolenCookie = await loginAndGetCookie("203.0.113.23");
+
+    // Verify cookie works before logout
+    const beforeLogout = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      headers: { Cookie: stolenCookie },
+    });
+    expect(beforeLogout.status).toBe(200);
+
+    // Logout increments session_epoch
+    const logoutRes = await exports.default.fetch(`${BASE_URL}/logout`, {
+      method: "POST",
+      headers: {
+        Cookie: stolenCookie,
+        Origin: BASE_URL,
+      },
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(logoutRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+    // Replaying the stolen cookie after logout is rejected on both API and UI
+    const afterLogoutApi = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      headers: {
+        Cookie: stolenCookie,
+        "CF-Connecting-IP": "203.0.113.24",
+      },
+    });
+    expect(afterLogoutApi.status).toBe(401);
+
+    const afterLogoutUi = await exports.default.fetch(`${BASE_URL}/`, {
+      headers: { Cookie: stolenCookie },
+    });
+    expect(afterLogoutUi.status).toBe(200);
+    expect(await afterLogoutUi.text()).toContain("Admin Sign In");
+
+    // Immediate re-login succeeds with a fresh session cookie at the new epoch
+    const freshCookie = await loginAndGetCookie("203.0.113.25");
+    const freshApi = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      headers: { Cookie: freshCookie },
+    });
+    expect(freshApi.status).toBe(200);
+  });
 });

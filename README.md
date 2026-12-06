@@ -8,18 +8,22 @@ Designed as a drop-in Apple Hide My Email replacement for a **Firefox + Android 
 
 ## Architecture Overview
 
-- **Stateless Pass-Through Relay:** Email bodies, subjects, and attachments are never written to disk or database storage. D1 (`freelay-db`) stores only alias metadata (`aliases`), opaque reverse-alias contact mappings (`reverse_aliases`), catch-all mode/rules (`settings`, `catch_all_rules`), and deleted-alias tombstones (`blocked_local_parts`).
-- **Inbound Flow (`external -> alias@mail.example.com -> OWNER_EMAIL`):**
-  - Verifies the topmost `mx.cloudflare.net` `Authentication-Results` header (with RFC 5322 comment stripping) and prepends an `[UNVERIFIED]` warning if SPF/DKIM/DMARC checks fail.
-  - Upserts an opaque `ra_<token>@mail.example.com` reverse-alias per external sender (and pre-creates tokens for external `Cc` recipients) and re-originates via `env.EMAIL.send()` to `OWNER_EMAIL`.
-  - Injects an HMAC-signed RFC 8058 `List-Unsubscribe` + `List-Unsubscribe-Post` header (stripping external `mailto:` unsubscribes) so Gmail's native **Unsubscribe** button mutes the alias in one tap without leaking `OWNER_EMAIL`.
-  - Enforces a pre-stream 15 MB size guard (`MAX_PARSE_BYTES`) and zero-loss fallback via `message.forward(OWNER_EMAIL)`.
-- **Outbound Flow (`OWNER_EMAIL -> ra_<token>@mail.example.com -> external`):**
-  - Requires envelope sender match plus cryptographic verification on the topmost `mx.cloudflare.net` `Authentication-Results` header (`dmarc=pass` and domain-aligned `dkim=pass`).
-  - Scrubs `OWNER_EMAIL` (including Gmail dot/`+tag`/`googlemail.com` variants), `OWNER_REDACT_NAMES`, internal `data-freelay-banner` notices, internal `ra_<token>` strings, and `@mail.gmail.com` / `@ALIAS_DOMAIN` Message-IDs before sending via `env.EMAIL.send()`.
+- **Stateless Pass-Through Relay:** Email bodies, subjects, and attachments are never written to disk or database storage. D1 (`freelay-db`) stores only alias metadata (`aliases`, including per-alias `unsub_version`), opaque reverse-alias contact mappings (`reverse_aliases`), catch-all mode/rules and `session_epoch` (`settings`, `catch_all_rules`), and deleted-alias tombstones (`blocked_local_parts`).
+- **Inbound Flow (`external -> alias@mail.example.com -> OWNER_EMAIL`, Flow A):**
+  - Validates a single `From` header and verifies the topmost `mx.cloudflare.net` `Authentication-Results` header (with RFC 5322 comment stripping), requiring aligned authentication (`dmarc=pass`, or aligned `dmarc=none` with passing SPF/DKIM and DKIM `header.i` alignment); unverified or unaligned mail is tagged with an `[UNVERIFIED]` warning.
+  - Upserts an opaque `ra_<token>@mail.example.com` reverse-alias per external sender (and pre-creates tokens for external `Cc` recipients) and re-originates to `OWNER_EMAIL` via `env.OWNER_EMAIL_SENDER` (when configured for platform-level recipient isolation) or `env.EMAIL.send()`.
+  - Injects an **HKDF-SHA256**-signed RFC 8058 `List-Unsubscribe` + `List-Unsubscribe-Post` header (versioned with per-alias `unsub_version`, stripping external `mailto:` unsubscribes) so Gmail's native **Unsubscribe** button mutes the alias in one tap without leaking `OWNER_EMAIL`.
+  - Enforces a pre-stream 15 MB size guard (`MAX_PARSE_BYTES`). When `ALLOW_RAW_FORWARD_FALLBACK` is `"true"` (default), oversized (>15 MB) or unsendable inbound messages fall back to `message.forward(OWNER_EMAIL)` and dispatch a companion `[freelay Security Warning]` email; when `"false"`, they are rejected without ever calling `message.forward()`.
+- **Outbound Flow (`OWNER_EMAIL -> ra_<token>@mail.example.com -> external`, Flow B):**
+  - Performs **zero-oracle pre-auth verification** before revealing reverse-alias validity or size rejection: checks envelope sender match against `OWNER_EMAIL`, single-`From` validation, and cryptographic verification of the topmost `mx.cloudflare.net` `Authentication-Results` header (`dmarc=pass` and domain-aligned `dkim=pass` with DKIM `header.i` validation).
+  - Scrubs `OWNER_EMAIL` (including Gmail dot/`+tag`/`googlemail.com` variants and URL-encoded `%2B`/`%40` forms), `OWNER_REDACT_NAMES` (including wrapped/whitespace-folded names), `Subject` headers, `.ics`/`.eml` attachments, internal `data-freelay-banner` notices (with Gmail-resilient HTML banner stripping), internal `ra_<token>` strings, and `@mail.gmail.com` / `@ALIAS_DOMAIN` Message-IDs before sending via `env.EMAIL.send()`.
   - Rejects failed deliveries directly (`message.setReject("Outbound relay delivery failed")`) so Gmail posts an immediate bounce in-thread.
-- **Asynchronous Bounce & Complaint Alerts (`queue`):**
-  - Consumes `cf.email.sending.message.bounced` and `cf.email.sending.message.complained` events from the `email-events` queue and sends Delivery Status Notifications from `bounce-alert@mail.example.com` to `OWNER_EMAIL` (with strict loop guards).
+- **Asynchronous Bounce & Complaint Alerts (`queue`, Flow C):**
+  - Consumes `cf.email.sending.message.bounced` and `cf.email.sending.message.complained` events from the `email-events` queue and sends Delivery Status Notifications from `bounce-alert@mail.example.com` to `OWNER_EMAIL` (routing via `env.OWNER_EMAIL_SENDER` when bound, with strict loop guards).
+- **Hardened HTTP & Auth Plane:**
+  - Disables default shadow origins (`workers_dev: false`, `preview_urls: false`), enforces strict HTTPS with HSTS (`Strict-Transport-Security`), and caps HTTP request bodies at **16 KB** (`413 Payload Too Large`).
+  - Protects endpoints with `AUTH_LIMITER` (`10` req / `60s`) and `ALIAS_LIMITER` (`30` req / `60s`), normalizing IPv6 client addresses to `/64` prefixes.
+  - Enforces `>= 32`-character secrets for `ADMIN_API_KEY`, `BITWARDEN_API_KEY`, and optional `HMAC_SECRET` (with distinct admin vs. Bitwarden keys), derives domain-separated **HKDF-SHA256** subkeys, and supports instant global logout revocation via D1 `session_epoch`.
 
 ---
 
@@ -70,13 +74,13 @@ Copy the returned `database_id` into your gitignored **`wrangler.local.jsonc`** 
   ],
 ```
 
-Apply the initial schema migration (`migrations/0001_init.sql`) to the remote database:
+Apply the database migrations (`migrations/0001_init.sql` and `migrations/0002_security_hardening.sql`, which are applied automatically in order) to the remote database:
 
 ```bash
 npx wrangler d1 migrations apply freelay-db --remote -c wrangler.local.jsonc
 ```
 
-### 3. Configure `wrangler.local.jsonc` Variables & Custom Domain Route
+### 3. Configure `wrangler.local.jsonc` Variables, Bindings & Custom Domain Route
 
 Update `"vars"` in **`wrangler.local.jsonc`** for your domain:
 
@@ -86,17 +90,25 @@ Update `"vars"` in **`wrangler.local.jsonc`** for your domain:
     "PUBLIC_BASE_URL": "https://freelay.example.com",
     "DEFAULT_CATCH_ALL_MODE": "disabled",
     "ALIAS_PREFIX_MODE": "hostname",
-    "MAX_PARSE_BYTES": "15728640"
+    "MAX_PARSE_BYTES": "15728640",
+    "ALLOW_RAW_FORWARD_FALLBACK": "true"
   }
 ```
 
 | Variable | Description |
 | :--- | :--- |
 | `ALIAS_DOMAIN` | Domain used for aliases and reverse-aliases (e.g., `mail.example.com`). |
-| `PUBLIC_BASE_URL` | HTTPS origin of the Worker (e.g., `https://freelay.example.com`). Required for RFC 8058 `List-Unsubscribe` URLs. Must start with `https://`. |
+| `PUBLIC_BASE_URL` | HTTPS origin of the Worker (e.g., `https://freelay.example.com`). Required for RFC 8058 `List-Unsubscribe` URLs and HSTS/HTTPS origin checks. Must start with `https://`. |
 | `DEFAULT_CATCH_ALL_MODE` | Initial fallback policy before overridden in the Web UI (`"disabled"`, `"rules"`, or `"all"`). |
 | `ALIAS_PREFIX_MODE` | `"hostname"` prepends extracted site/app brand (e.g., `netflix.a8f3k2@...`); `"random"` generates 8 random characters. |
-| `MAX_PARSE_BYTES` | Maximum raw MIME bytes parsed in-memory (`"15728640"` = 15 MB). Larger inbound messages fall back to `message.forward(OWNER_EMAIL)`. |
+| `MAX_PARSE_BYTES` | Maximum raw MIME bytes parsed in-memory (`"15728640"` = 15 MB). |
+| `ALLOW_RAW_FORWARD_FALLBACK` | `"true"` (default) falls back to `message.forward(OWNER_EMAIL)` for >15 MB or unsendable inbound mail and dispatches a companion `[freelay Security Warning]` email; `"false"` rejects oversized/unsendable inbound messages without ever calling `message.forward()`. |
+
+#### Shadow-Origin Lockdown & Rate Limiters
+
+`wrangler.jsonc` sets `"workers_dev": false` and `"preview_urls": false` so the Worker is never exposed on default `*.workers.dev` or preview subdomains—keep these disabled in `wrangler.local.jsonc`. Both `AUTH_LIMITER` (`10` req / `60s`) and `ALIAS_LIMITER` (`30` req / `60s`) are bound under `"ratelimits"` and apply IPv6 `/64` prefix normalization.
+
+#### Custom Domain Route
 
 Attach your custom domain (e.g., `freelay.example.com`) to the `freelay` Worker in the Cloudflare Dashboard or by adding `"routes"` in `wrangler.local.jsonc`:
 
@@ -108,6 +120,24 @@ Attach your custom domain (e.g., `freelay.example.com`) to the `freelay` Worker 
     }
   ],
 ```
+
+#### Optional `OWNER_EMAIL_SENDER` Recipient Isolation
+
+For platform-level recipient isolation on Flow A (inbound mail to owner) and Flow C (bounce/complaint alerts to owner), you can add a second `send_email` binding named `OWNER_EMAIL_SENDER` in your gitignored **`wrangler.local.jsonc`** with `destination_address` locked to your verified `OWNER_EMAIL`:
+
+```jsonc
+  "send_email": [
+    {
+      "name": "EMAIL"
+    },
+    {
+      "name": "OWNER_EMAIL_SENDER",
+      "destination_address": "owner@gmail.com"
+    }
+  ],
+```
+
+When `OWNER_EMAIL_SENDER` is bound, Flow A and Flow C send exclusively through it so Cloudflare enforces at the platform layer that those flows can never deliver to any recipient other than `OWNER_EMAIL`, while `EMAIL` continues to handle outbound Flow B replies to external recipients. (Keep `OWNER_EMAIL_SENDER` only in gitignored `wrangler.local.jsonc` so your real `OWNER_EMAIL` is never committed.)
 
 ### 4. Create the Bounce & Complaint Queue
 
@@ -146,14 +176,16 @@ In the Cloudflare Dashboard (**Email** → **Email Routing** → **Routing rules
 
 ### 6. Set Worker Secrets
 
-Generate two independent high-entropy keys (at least 32 bytes / 64 hex chars):
+Generate independent high-entropy keys (minimum **32 characters** enforced at runtime; 32 bytes / 64 hex chars recommended):
 
 ```bash
-# Run twice to generate separate ADMIN_API_KEY and BITWARDEN_API_KEY values
+# Run twice for ADMIN_API_KEY and BITWARDEN_API_KEY (and optionally a third time for HMAC_SECRET)
 openssl rand -hex 32
 ```
 
-Store all 5 secrets in Cloudflare Workers (`wrangler.jsonc`, `wrangler.local.jsonc`, and git must never contain real emails, names, or secrets):
+`ADMIN_API_KEY` and `BITWARDEN_API_KEY` **must be distinct** and at least 32 characters each. If you also configure `HMAC_SECRET`, it must also be at least 32 characters (if omitted, HKDF-SHA256 subkeys are derived from `ADMIN_API_KEY`).
+
+Store your secrets in Cloudflare Workers (`wrangler.jsonc`, `wrangler.local.jsonc`, and git must never contain real emails, names, or secrets):
 
 ```bash
 npx wrangler secret put OWNER_EMAIL -c wrangler.local.jsonc
@@ -166,10 +198,13 @@ npx wrangler secret put OWNER_REDACT_NAMES -c wrangler.local.jsonc
 # Enter comma-separated names to scrub from quoted Gmail replies, e.g.: Jane Doe,Jane
 
 npx wrangler secret put ADMIN_API_KEY -c wrangler.local.jsonc
-# Enter first 64-hex secret (used for Web UI login, /api/manage/*, and HMAC signing)
+# Enter first 64-hex secret (>= 32 chars, used for Web UI login and /api/manage/*)
 
 npx wrangler secret put BITWARDEN_API_KEY -c wrangler.local.jsonc
-# Enter second 64-hex secret (create-only scope for Bitwarden clients)
+# Enter second distinct 64-hex secret (>= 32 chars, create-only scope for Bitwarden clients)
+
+# Optional: dedicated HKDF-SHA256 signing secret (defaults to ADMIN_API_KEY if omitted; >= 32 chars if set)
+npx wrangler secret put HMAC_SECRET -c wrangler.local.jsonc
 ```
 
 ### 7. Deploy
@@ -204,9 +239,10 @@ Add a strict **DMARC** `TXT` record at `_dmarc.mail.example.com` (or `_dmarc` if
 ### Least-Privilege `BITWARDEN_API_KEY` Scope
 
 Always configure Bitwarden clients with `BITWARDEN_API_KEY`—**never** `ADMIN_API_KEY`:
-- `BITWARDEN_API_KEY` is **create-only**: it is accepted exclusively by `POST /api/alias/random/new` and `POST /api/v1/aliases`.
+- `BITWARDEN_API_KEY` is **create-only**: it is accepted exclusively by `POST /api/alias/random/new` and `POST /api/v1/aliases` (protected by `ALIAS_LIMITER` at 30 req/60s).
 - Requests presenting `BITWARDEN_API_KEY` to `POST /login` or any `/api/manage/*` endpoint are immediately rejected with **`403 Forbidden`** (`{ "error": "Insufficient key scope" }`).
-- Even if a Bitwarden browser extension or mobile device is compromised, an attacker cannot log into the Web UI, list your aliases, read contacts, toggle/delete aliases, or change catch-all settings.
+- **Tombstone Containment:** `BITWARDEN_API_KEY` **cannot unblock deleted aliases**. If an alias local-part is recorded in `blocked_local_parts`, Bitwarden creation requests for that local-part remain blocked until explicitly unblocked or re-created by the admin.
+- Even if a Bitwarden browser extension or mobile device is compromised, an attacker cannot log into the Web UI, list your aliases, read contacts, toggle/delete aliases, unblock tombstones, or change catch-all settings.
 
 ### Option A: SimpleLogin (Self-Hosted Mode)
 
@@ -231,17 +267,17 @@ Recommended for both **Bitwarden Android** (supports `androidapp://` native app 
 
 ## Web Dashboard & Daily Usage
 
-Open `https://freelay.example.com` (`GET /`) on your phone or desktop and sign in with `ADMIN_API_KEY` (sets an `HttpOnly; Secure; SameSite=Strict` `__Host-freelay_session` cookie valid for 30 days, protected by `AUTH_LIMITER` brute-force rate limiting and same-origin CSRF checks).
+Open `https://freelay.example.com` (`GET /`) on your phone or desktop and sign in with `ADMIN_API_KEY` (sets an `HttpOnly; Secure; SameSite=Strict` `__Host-freelay_session` cookie valid for 30 days, protected by `AUTH_LIMITER`, same-origin CSRF checks, and server-side `session_epoch` revocation on `POST /logout`).
 
 - **Quick Create (Custom or Random Alias):** Enter an optional local-part (e.g., `dentist` → `dentist@mail.example.com`) or leave blank for a random 8-character alias, add an optional note, and tap **Create & Copy**.
 - **Live Catch-All & Tombstones:** Expand the **Catch-All Control** panel to switch live without redeploying:
   - **Off (`disabled`):** Rejects unknown recipients (`Address does not exist`).
   - **Wildcard Rules (`rules`):** Auto-creates aliases matching enabled glob patterns (`go-*`, `*.vip`, `shop.*`) and rejects all others.
   - **Open Catch-All (`all`):** Auto-creates any valid RFC 5321 address on first inbound email (`ra_*` and reserved infrastructure names like `postmaster`, `abuse`, `dmarc`, `bounce-alert`, `cf-bounce` are always blocked).
-  - **Deleted-Alias Tombstones:** Deleting an alias permanently rejects future inbound mail to that address and records it in `blocked_local_parts`, preventing active catch-all modes from resurrecting it. Re-creating the alias manually or tapping **Unblock** in the **Blocked (Deleted) Addresses** drawer clears the tombstone.
+  - **Deleted-Alias Tombstones:** Deleting an alias permanently rejects future inbound mail to that address and records it in `blocked_local_parts`, preventing active catch-all modes or `BITWARDEN_API_KEY` requests from resurrecting it. Re-creating the alias manually as admin or tapping **Unblock** in the **Blocked (Deleted) Addresses** drawer clears the tombstone.
 - **Cold Compose ("Send Cold Email"):** Pick an alias, enter an external recipient email and optional subject, and generate a `ra_<token>@mail.example.com` reverse-alias with 1-tap **Copy Reverse-Alias** and **Open in Mail App** (`mailto:`) buttons.
-- **Alias Management & Known Contacts:** Search aliases, edit notes inline, toggle **Mute** / **Enable** (muted aliases silently drop inbound mail without notifying spammers), delete aliases, or expand **Known Contacts** to copy/mail any `ra_<token>` contact.
-- **1-Click Gmail Unsubscribe:** Clicking **Unsubscribe** in Gmail sends a `POST` to `/api/unsubscribe/:token` (verified via domain-separated HMAC) to mute the alias (`enabled = 0`) without contacting the external sender. Opening the URL via `GET` renders a confirmation page without mutating state so link prefetchers cannot disable aliases.
+- **Alias Management & Known Contacts:** Search aliases, edit notes inline, toggle **Mute** / **Enable** (muted aliases silently drop inbound mail without notifying spammers; re-enabling rotates `unsub_version` so prior unsubscribe links cannot be replayed), delete aliases, or expand **Known Contacts** to copy/mail any `ra_<token>` contact.
+- **1-Click Gmail Unsubscribe:** Clicking **Unsubscribe** in Gmail sends a `POST` to `/api/unsubscribe/:token` (verified via HKDF-derived HMAC and current `unsub_version`) to mute the alias (`enabled = 0`) without contacting the external sender. Opening the URL via `GET` renders a confirmation page without mutating state so link prefetchers cannot disable aliases.
 
 ---
 
@@ -253,7 +289,7 @@ Create a gitignored `.dev.vars` file from the template:
 cp .dev.vars.example .dev.vars
 ```
 
-Edit `.dev.vars` with local placeholder or test values (`OWNER_EMAIL`, `OWNER_DISPLAY_NAME`, `OWNER_REDACT_NAMES`, `ADMIN_API_KEY`, `BITWARDEN_API_KEY`).
+Edit `.dev.vars` with local placeholder or test values (`OWNER_EMAIL`, `OWNER_DISPLAY_NAME`, `OWNER_REDACT_NAMES`, `ADMIN_API_KEY`, `BITWARDEN_API_KEY`, and optionally `HMAC_SECRET` — ensuring keys are `>= 32` characters and `ADMIN_API_KEY !== BITWARDEN_API_KEY`).
 
 Run type generation, strict TypeScript checking, and the full `workerd`/Miniflare Vitest suite:
 
@@ -264,7 +300,7 @@ npm run typegen
 # Strict TypeScript type check
 npm run typecheck
 
-# Run all 6 test suites (50 tests) inside @cloudflare/vitest-plugin (workerd + D1)
+# Run the full test suite inside @cloudflare/vitest-plugin (workerd + D1)
 npm test
 
 # Or run all checks together
@@ -285,5 +321,5 @@ npm run dev:local
 
 ## Security & License
 
-- See [SECURITY.md](./SECURITY.md) for private vulnerability reporting and self-hosting security hygiene.
+- See [SECURITY.md](./SECURITY.md) for private vulnerability reporting, security controls, and self-hosting hygiene.
 - Licensed under the [MIT License](./LICENSE).

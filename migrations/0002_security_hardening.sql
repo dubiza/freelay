@@ -1,0 +1,1 @@
+ALTER TABLE aliases ADD COLUMN unsub_version INTEGER NOT NULL DEFAULT 1;

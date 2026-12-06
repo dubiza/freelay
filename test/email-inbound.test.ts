@@ -299,7 +299,9 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
     expect(payload.text).toContain("Reply-To differs from From: attacker@evil-reply.example");
     expect(payload.text).toContain("[/freelay-notice]");
 
-    expect(payload.html).toContain('<div data-freelay-banner="1"');
+    expect(payload.html).toContain('id="freelay-banner"');
+    expect(payload.html).toContain('data-freelay-banner="1"');
+    expect(payload.html).toContain("[freelay-notice]");
     expect(payload.html).toContain("Warning: Sender failed SPF/DKIM/DMARC verification.");
     expect(payload.html).toContain("Reply-To differs from From: attacker@evil-reply.example");
 
@@ -401,7 +403,7 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
   it("executes zero-loss message.forward(OWNER_EMAIL) fallback when rawSize exceeds 15 MB or EmailSender throws", async () => {
     await createTestAlias("heavy");
 
-    // 1. >15 MB rawSize guard (does not call sender.send or fail stream)
+    // 1. >15 MB rawSize guard forwards raw message and dispatches [freelay Security Warning]
     {
       const { message, forwards, rejectReasons } = createForwardableEmailMessage({
         from: "sender@vendor.example",
@@ -416,11 +418,18 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
       await waitOnExecutionContext(ctx);
 
       expect(rejectReasons).toEqual([]);
-      expect(mock.sent).toHaveLength(0);
       expect(forwards).toHaveLength(1);
       expect(forwards[0].rcptTo).toBe(env.OWNER_EMAIL);
       expect(forwards[0].headers?.get("X-Relay-Fallback")).toBe("size-limit");
       expect(forwards[0].headers?.get("X-Relay-Alias")).toBe("heavy@mail.example.com");
+
+      expect(mock.sent).toHaveLength(1);
+      expect(mock.sent[0].to).toBe(env.OWNER_EMAIL);
+      expect(mock.sent[0].subject).toBe(
+        "[freelay Security Warning] Large email forwarded directly to heavy@mail.example.com",
+      );
+      expect(mock.sent[0].headers?.["X-Relay-Processed"]).toBe("inbound");
+      expect(mock.sent[0].text).toContain("do NOT click Reply or Unsubscribe");
     }
 
     // 2. EmailSender throws -> falls back to message.forward(OWNER_EMAIL)
@@ -499,5 +508,193 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
       expect(forwards).toEqual([]);
       expect(rejectReasons).toEqual([]);
     }
+  });
+
+  it("flags unaligned dmarc=none spoofing as [UNVERIFIED] without CC pre-creation, while trusting aligned dmarc=none", async () => {
+    // 1. Unaligned dmarc=none (attacker passes SPF/DKIM on attacker.example while spoofing From: trustedbank.example)
+    const unalignedAliasId = await createTestAlias("dmarc-unaligned");
+    {
+      const rawMime = buildRawMimeMessage({
+        authResultsHeaders: [
+          "mx.cloudflare.net; spf=pass smtp.mailfrom=bounce@attacker.example; dkim=pass header.d=attacker.example; dmarc=none",
+        ],
+        from: "Bank Alerts <alerts@trustedbank.example>",
+        to: "dmarc-unaligned@mail.example.com",
+        cc: "spam1@evil.example, spam2@evil.example",
+        subject: "Urgent login",
+        textBody: "Click here",
+        htmlBody: "<p>Click here</p>",
+      });
+
+      const { message, rejectReasons } = createForwardableEmailMessage({
+        from: "bounce@attacker.example",
+        to: "dmarc-unaligned@mail.example.com",
+        rawMime,
+      });
+      const mock = createMockEmailSender();
+      const ctx = createExecutionContext();
+
+      await handleEmail(message, env, ctx, mock.sender);
+      await waitOnExecutionContext(ctx);
+
+      expect(rejectReasons).toEqual([]);
+      expect(mock.sent).toHaveLength(1);
+      const fromObj = mock.sent[0].from as { email: string; name: string };
+      expect(fromObj.name.startsWith("[UNVERIFIED] ")).toBe(true);
+      expect(mock.sent[0].text).toContain("Warning: Sender failed SPF/DKIM/DMARC verification.");
+      expect(mock.sent[0].headers?.["X-Original-Cc"]).toBeUndefined();
+
+      // Verify CC amplification was blocked (only primary From reverse-alias created, not CC targets)
+      const ccRows = await env.DB.prepare(
+        "SELECT recipient_email FROM reverse_aliases WHERE alias_id = ? ORDER BY recipient_email ASC",
+      )
+        .bind(unalignedAliasId)
+        .all<{ recipient_email: string }>();
+      expect(ccRows.results.map((r) => r.recipient_email)).toEqual([
+        "alerts@trustedbank.example",
+      ]);
+    }
+
+    // 2. Aligned dmarc=none (e.g. smallbiz.example has no DMARC record, but SPF smtp.mailfrom aligns)
+    const alignedAliasId = await createTestAlias("dmarc-aligned");
+    {
+      const rawMime = buildRawMimeMessage({
+        authResultsHeaders: [
+          "mx.cloudflare.net; spf=pass smtp.mailfrom=mailer@smallbiz.example; dkim=none; dmarc=none",
+        ],
+        from: "Small Biz <billing@smallbiz.example>",
+        to: "dmarc-aligned@mail.example.com",
+        cc: "accountant@smallbiz.example",
+        subject: "Receipt",
+        textBody: "Thanks",
+      });
+
+      const { message, rejectReasons } = createForwardableEmailMessage({
+        from: "mailer@smallbiz.example",
+        to: "dmarc-aligned@mail.example.com",
+        rawMime,
+      });
+      const mock = createMockEmailSender();
+      const ctx = createExecutionContext();
+
+      await handleEmail(message, env, ctx, mock.sender);
+      await waitOnExecutionContext(ctx);
+
+      expect(rejectReasons).toEqual([]);
+      expect(mock.sent).toHaveLength(1);
+      const fromObj = mock.sent[0].from as { email: string; name: string };
+      expect(fromObj.name.startsWith("[UNVERIFIED] ")).toBe(false);
+      expect(mock.sent[0].headers?.["X-Original-Cc"]).toContain("accountant@smallbiz.example");
+
+      const raRows = await env.DB.prepare(
+        "SELECT recipient_email FROM reverse_aliases WHERE alias_id = ? ORDER BY recipient_email ASC",
+      )
+        .bind(alignedAliasId)
+        .all<{ recipient_email: string }>();
+      expect(raRows.results.map((r) => r.recipient_email)).toEqual([
+        "accountant@smallbiz.example",
+        "billing@smallbiz.example",
+      ]);
+    }
+  });
+
+  it("caps inbound attachments at 32 and appends an omission notice banner when exceeded", async () => {
+    await createTestAlias("manyfiles");
+
+    const boundary = "cap-boundary-35";
+    const parts: string[] = [
+      `--${boundary}`,
+      "Content-Type: text/plain; charset=UTF-8",
+      "",
+      "Please see attached files.",
+      `--${boundary}`,
+      "Content-Type: text/html; charset=UTF-8",
+      "",
+      "<p>Please see attached files.</p>",
+    ];
+
+    for (let i = 1; i <= 35; i++) {
+      parts.push(
+        `--${boundary}`,
+        `Content-Type: text/plain; name="file-${i}.txt"`,
+        `Content-Disposition: attachment; filename="file-${i}.txt"`,
+        "",
+        `content-${i}`,
+      );
+    }
+    parts.push(`--${boundary}--`, "");
+
+    const rawMime = [
+      "Authentication-Results: mx.cloudflare.net; spf=pass smtp.mailfrom=sender.example; dkim=pass header.d=sender.example; dmarc=pass header.from=sender.example",
+      "From: Sender <sender@sender.example>",
+      "To: manyfiles@mail.example.com",
+      "Subject: 35 attachments",
+      "MIME-Version: 1.0",
+      `Content-Type: multipart/mixed; boundary="${boundary}"`,
+      "",
+      parts.join("\r\n"),
+    ].join("\r\n");
+
+    const { message, rejectReasons } = createForwardableEmailMessage({
+      from: "sender@sender.example",
+      to: "manyfiles@mail.example.com",
+      rawMime,
+    });
+    const mock = createMockEmailSender();
+    const ctx = createExecutionContext();
+
+    await handleEmail(message, env, ctx, mock.sender);
+    await waitOnExecutionContext(ctx);
+
+    expect(rejectReasons).toEqual([]);
+    expect(mock.sent).toHaveLength(1);
+    const payload = mock.sent[0];
+    expect(payload.attachments).toHaveLength(32);
+    expect(payload.text).toContain(
+      "Note: 3 additional attachment(s) omitted (32-attachment relay limit).",
+    );
+    expect(payload.html).toContain(
+      "Note: 3 additional attachment(s) omitted (32-attachment relay limit).",
+    );
+  });
+
+  it("marks single-header multi-mailbox From as [UNVERIFIED] without CC pre-creation", async () => {
+    const aliasId = await createTestAlias("multifrom-in");
+    const rawMime = buildRawMimeMessage({
+      authResultsHeaders: [
+        "mx.cloudflare.net; spf=pass smtp.mailfrom=vendor.example; dkim=pass header.d=vendor.example; dmarc=pass header.from=vendor.example",
+      ],
+      from: "Billing <billing@vendor.example>, Attacker <attacker@evil.example>",
+      to: "multifrom-in@mail.example.com",
+      cc: "cc-victim@evil.example",
+      subject: "Multi-mailbox From",
+      textBody: "Body",
+    });
+
+    const { message, rejectReasons } = createForwardableEmailMessage({
+      from: "billing@vendor.example",
+      to: "multifrom-in@mail.example.com",
+      rawMime,
+    });
+    const mock = createMockEmailSender();
+    const ctx = createExecutionContext();
+
+    await handleEmail(message, env, ctx, mock.sender);
+    await waitOnExecutionContext(ctx);
+
+    expect(rejectReasons).toEqual([]);
+    expect(mock.sent).toHaveLength(1);
+    const fromObj = mock.sent[0].from as { email: string; name: string };
+    expect(fromObj.name.startsWith("[UNVERIFIED] ")).toBe(true);
+    expect(mock.sent[0].headers?.["X-Original-Cc"]).toBeUndefined();
+
+    const raRows = await env.DB.prepare(
+      "SELECT recipient_email FROM reverse_aliases WHERE alias_id = ?",
+    )
+      .bind(aliasId)
+      .all<{ recipient_email: string }>();
+    expect(raRows.results.map((r) => r.recipient_email)).toEqual([
+      "billing@vendor.example",
+    ]);
   });
 });

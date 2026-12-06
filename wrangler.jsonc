@@ -3,6 +3,8 @@
   "name": "freelay",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-05",
+  "workers_dev": false,
+  "preview_urls": false,
   "observability": {
     "enabled": true,
     "traces": {
@@ -40,6 +42,14 @@
         "limit": 10,
         "period": 60
       }
+    },
+    {
+      "name": "ALIAS_LIMITER",
+      "namespace_id": "1002",
+      "simple": {
+        "limit": 30,
+        "period": 60
+      }
     }
   ],
   "vars": {
@@ -47,6 +57,7 @@
     "PUBLIC_BASE_URL": "https://freelay.example.com",
     "DEFAULT_CATCH_ALL_MODE": "disabled",
     "ALIAS_PREFIX_MODE": "hostname",
-    "MAX_PARSE_BYTES": "15728640"
+    "MAX_PARSE_BYTES": "15728640",
+    "ALLOW_RAW_FORWARD_FALLBACK": "true"
   }
 }
