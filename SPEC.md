@@ -396,7 +396,7 @@ Triggered in `email(message, env, ctx)` when normalized `message.to` local-part 
         - **`"rules"`:** Load enabled rows from `catch_all_rules` and test `localPart` against a **ReDoS-safe glob matcher** (escape regex metacharacters except `*` and `?`, mapping `*` -> `[a-z0-9._+-]*` and `?` -> `[a-z0-9._+-]`, anchored `^(?:...)$` case-insensitive). If matched, race-safely auto-create the alias (`source_hostname = "rule:" + matchedRule.pattern`, `note = matchedRule.note || "Auto-created (" + matchedRule.pattern + ")"`); otherwise call `message.setReject("Address does not exist")` and return.
 3. **Pre-Stream 15 MB Size Guard (Memory Protection):**
    - Check `message.rawSize > config.maxParseBytes` (default 15 MB) **before** reading `message.raw`.
-   - If oversized, immediately execute zero-loss fallback and record inbound count via `ctx.waitUntil()`:
+   - When `ALLOW_RAW_FORWARD_FALLBACK="false"` (default), reject with `message.setReject("Message exceeds 15 MB relay limit")`; when explicitly enabled (`"true"`), forward via `message.forward(env.OWNER_EMAIL, ...)` and dispatch a threaded `[freelay Security Warning]` email:
      ```ts
      await message.forward(env.OWNER_EMAIL, new Headers({
        "X-Relay-Fallback": "size-limit",
@@ -423,13 +423,7 @@ Triggered in `email(message, env, ctx)` when normalized `message.to` local-part 
      - `"List-Unsubscribe-Post": "List-Unsubscribe=One-Click"`
    - **Stateless Threading Headers:** Because Cloudflare Email Sending auto-generates `Message-ID` (and rejects `Message-ID` in `headers`), preserve conversation threading by appending the incoming `Message-ID` to `References` (trimmed to root + latest 24 IDs, max 25 total) and setting `In-Reply-To` to incoming `In-Reply-To || Message-ID`. Add `"X-Relay-Processed": "inbound"` and `"X-Original-Cc"` (if present).
    - **Attachments:** Map `parsed.attachments` directly as binary `Uint8Array` (`disposition: att.disposition === "inline" || Boolean(att.contentId) ? "inline" : "attachment"`, `type: att.mimeType || "application/octet-stream"`, `filename: att.filename || "attachment"`, and `contentId: att.contentId ? att.contentId.replace(/^<|>$/g, "") : undefined`).
-   - **Zero-Loss Fallback:** Call `await sender.send(...)` (`from`: `{ email: reverseAliasEmail ?? "noreply@" + env.ALIAS_DOMAIN, name: formattedFromName }`, `to`: `env.OWNER_EMAIL`, `replyTo`: `reverseAliasEmail`, `subject`: `parsed.subject || "(No Subject)"`, ensuring at least `text` or `html` is non-empty—defaulting `text: " "` if both empty). If `sender.send()` throws **any** error, log a structured warning and execute:
-     ```ts
-     await message.forward(env.OWNER_EMAIL, new Headers({
-       "X-Relay-Fallback": "send-error",
-       "X-Relay-Alias": alias.email,
-     }));
-     ```
+   - **Fail-Closed Fallback & Attachment-Stripped Retry:** Call `await sender.send(...)` (`from`: `{ email: reverseAliasEmail ?? "noreply@" + env.ALIAS_DOMAIN, name: formattedFromName }`, `to`: `env.OWNER_EMAIL`, `replyTo`: `reverseAliasEmail`, `subject`: `parsed.subject || "(No Subject)"`, ensuring at least `text` or `html` is non-empty—defaulting `text: " "` if both empty). If `sender.send()` throws and attachments were present, retry once without attachments (adding a `[freelay-notice]` omission banner). If delivery still fails, reject when `ALLOW_RAW_FORWARD_FALLBACK="false"` (default), or fall back to `message.forward(env.OWNER_EMAIL, ...)` + threaded `[freelay Security Warning]` when `ALLOW_RAW_FORWARD_FALLBACK="true"`.
 7. **Isolated Telemetry:** Outside the send/fallback `try/catch`, call `ctx.waitUntil(repo.incrementInbound(alias.id).catch(logError))` so a D1 hiccup after delivery **never** triggers a duplicate `message.forward()`.
 
 ---

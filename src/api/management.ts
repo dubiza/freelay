@@ -30,6 +30,7 @@ import {
   buildClearSessionCookie,
   buildSessionCookie,
   checkAuthRateLimit,
+  isCrossOriginBrowserRequest,
   jsonError,
   parseSessionCookie,
   readBoundedBodyText,
@@ -148,6 +149,12 @@ function parsePagination(
  */
 export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
   app.post("/login", async (c) => {
+    // Reject cross-origin browser requests before consuming AUTH_LIMITER so third-party
+    // pages cannot exhaust the owner's IP rate-limit quota.
+    if (isCrossOriginBrowserRequest(c.req.raw)) {
+      return jsonError(403, "CSRF validation failed");
+    }
+
     // Rate-limit login attempts BEFORE verifying credentials to prevent brute-forcing.
     const rateLimited = await checkAuthRateLimit(c.req.raw, c.env);
     if (rateLimited) {
@@ -349,6 +356,9 @@ export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
     let created: AliasRecord | null = null;
     for (let attempt = 0; attempt < MAX_RANDOM_ALIAS_RETRIES; attempt += 1) {
       const localPart = generateRandomLocalPart(8);
+      if (await repo.isLocalPartBlocked(localPart)) {
+        continue;
+      }
       try {
         created = await repo.createAlias({
           localPart,
@@ -356,7 +366,7 @@ export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
           note,
           sourceHostname: "custom",
           enabled: true,
-          clearTombstone: true,
+          clearTombstone: false,
         });
         break;
       } catch (err) {

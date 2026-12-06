@@ -58,6 +58,6 @@
     "DEFAULT_CATCH_ALL_MODE": "disabled",
     "ALIAS_PREFIX_MODE": "hostname",
     "MAX_PARSE_BYTES": "15728640",
-    "ALLOW_RAW_FORWARD_FALLBACK": "true"
+    "ALLOW_RAW_FORWARD_FALLBACK": "false"
   }
 }

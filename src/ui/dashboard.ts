@@ -275,7 +275,9 @@ const DASHBOARD_SCRIPT = `
   const composeResultEl = document.getElementById("compose-result");
   const searchInput = document.getElementById("alias-search");
   const refreshBtn = document.getElementById("refresh-aliases");
+  const aliasCountEl = document.getElementById("alias-count");
   const aliasListEl = document.getElementById("alias-list");
+  const loadMoreBtn = document.getElementById("load-more-aliases");
   const catchAllModeBtns = document.querySelectorAll("[data-catchall-mode]");
   const ruleForm = document.getElementById("rule-form");
   const rulePatternInput = document.getElementById("rule-pattern");
@@ -285,6 +287,8 @@ const DASHBOARD_SCRIPT = `
 
   let toastTimer = null;
   let searchTimer = null;
+  let loadedAliases = [];
+  let totalAliases = 0;
 
   function showToast(message) {
     if (!toastEl) return;
@@ -698,16 +702,30 @@ const DASHBOARD_SCRIPT = `
     }
   }
 
-  async function loadAliases() {
+  async function loadAliases(append) {
     if (!aliasListEl) return;
     const search = searchInput ? searchInput.value.trim() : "";
-    const qs = search ? "?search=" + encodeURIComponent(search) + "&limit=50" : "?limit=50";
+    const offset = append ? loadedAliases.length : 0;
+    const params = new URLSearchParams({ limit: "50", offset: String(offset) });
+    if (search) params.set("search", search);
     try {
-      const data = await apiJson("/api/manage/aliases" + qs, { method: "GET" });
-      const aliases = data.aliases || [];
-      renderAliases(aliases);
+      const data = await apiJson("/api/manage/aliases?" + params.toString(), { method: "GET" });
+      const page = data.aliases || [];
+      totalAliases = Number(data.total || 0);
+      loadedAliases = append ? loadedAliases.concat(page) : page;
+      renderAliases(loadedAliases);
+      if (aliasCountEl) {
+        aliasCountEl.textContent = String(totalAliases);
+      }
+      if (loadMoreBtn) {
+        if (loadedAliases.length < totalAliases) {
+          loadMoreBtn.classList.remove("hidden");
+        } else {
+          loadMoreBtn.classList.add("hidden");
+        }
+      }
       if (!search) {
-        updateComposeSelect(aliases);
+        updateComposeSelect(loadedAliases);
       }
     } catch (err) {
       showToast(err.message);
@@ -859,13 +877,19 @@ const DASHBOARD_SCRIPT = `
 
   if (refreshBtn) {
     refreshBtn.addEventListener("click", () => {
-      loadAliases();
+      loadAliases(false);
       loadCatchAll();
     });
   }
 
+  if (loadMoreBtn) {
+    loadMoreBtn.addEventListener("click", () => {
+      loadAliases(true);
+    });
+  }
+
   if (aliasListEl) {
-    loadAliases();
+    loadAliases(false);
     loadCatchAll();
   }
 })();
@@ -1034,7 +1058,10 @@ export function renderDashboardHtml(opts: {
 
     <section class="card">
       <div class="row">
-        <h2 class="grow">Aliases</h2>
+        <div class="row grow">
+          <h2>Aliases</h2>
+          <span id="alias-count" class="pill">0</span>
+        </div>
         <button id="refresh-aliases" type="button" class="sm">Refresh</button>
       </div>
       <input
@@ -1044,6 +1071,7 @@ export function renderDashboardHtml(opts: {
         autocomplete="off"
       >
       <div id="alias-list" class="col"></div>
+      <button id="load-more-aliases" type="button" class="hidden">Load More</button>
     </section>
   </main>
 

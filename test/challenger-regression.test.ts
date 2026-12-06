@@ -3,7 +3,12 @@ import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import worker from "../src/index";
 import { normalizeRateLimitKey } from "../src/api/middleware";
-import { parseConfig, validateSecretConfiguration } from "../src/config";
+import {
+  isRoutableExternalAddress,
+  isWeakOrPlaceholderSecret,
+  parseConfig,
+  validateSecretConfiguration,
+} from "../src/config";
 import { FreelayRepository } from "../src/db/repository";
 import { matchesCatchAllPattern, validateCatchAllPattern, validateLocalPart } from "../src/services/alias-generator";
 import { isDomainAligned, parseTopAuthenticationResults, stripRfc5322Comments } from "../src/services/auth-headers";
@@ -916,7 +921,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
         expect((mock.sent[0].headers?.["In-Reply-To"] ?? "").length).toBeLessThanOrEqual(998);
       }
 
-      // 4. ALLOW_RAW_FORWARD_FALLBACK=false and canBeForwarded=false never call message.forward()
+      // 4. Default ALLOW_RAW_FORWARD_FALLBACK=false and canBeForwarded=false never call message.forward()
       const smallMime = buildRawMimeMessage({
         authResultsHeaders: [
           "mx.cloudflare.net; spf=pass smtp.mailfrom=vendor.example; dkim=pass header.d=vendor.example; dmarc=pass header.from=vendor.example",
@@ -928,7 +933,6 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       });
 
       {
-        const noFallbackEnv = { ...env, ALLOW_RAW_FORWARD_FALLBACK: "false" } as unknown as Env;
         const { message, rejectReasons, forwards } = createForwardableEmailMessage({
           from: "vendor@vendor.example",
           to: alias.email,
@@ -937,12 +941,14 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
         });
         const mock = createMockEmailSender();
         const ctx = createExecutionContext();
-        await handleEmail(message, noFallbackEnv, ctx, mock.sender);
+        await handleEmail(message, env, ctx, mock.sender);
         await waitOnExecutionContext(ctx);
         expect(forwards).toHaveLength(0);
         expect(mock.sent).toHaveLength(0);
         expect(rejectReasons).toEqual(["Message exceeds 15 MB relay limit"]);
       }
+
+      const optInFallbackEnv = { ...env, ALLOW_RAW_FORWARD_FALLBACK: "true" } as unknown as Env;
 
       {
         const { message, rejectReasons, forwards } = createForwardableEmailMessage({
@@ -954,14 +960,14 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
         });
         const mock = createMockEmailSender();
         const ctx = createExecutionContext();
-        await handleEmail(message, env, ctx, mock.sender);
+        await handleEmail(message, optInFallbackEnv, ctx, mock.sender);
         await waitOnExecutionContext(ctx);
         expect(forwards).toHaveLength(0);
         expect(mock.sent).toHaveLength(0);
         expect(rejectReasons).toEqual(["Message exceeds 15 MB relay limit"]);
       }
 
-      // 5. ALLOW_RAW_FORWARD_FALLBACK=true sends companion [freelay Security Warning] on size-limit
+      // 5. Opt-in ALLOW_RAW_FORWARD_FALLBACK=true sends companion [freelay Security Warning] on size-limit
       {
         const { message, rejectReasons, forwards } = createForwardableEmailMessage({
           from: "vendor@vendor.example",
@@ -972,7 +978,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
         });
         const mock = createMockEmailSender();
         const ctx = createExecutionContext();
-        await handleEmail(message, env, ctx, mock.sender);
+        await handleEmail(message, optInFallbackEnv, ctx, mock.sender);
         await waitOnExecutionContext(ctx);
         expect(rejectReasons).toEqual([]);
         expect(forwards).toHaveLength(1);
@@ -1516,7 +1522,10 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       expect(normalizeRateLimitKey("2001:db8:abcd:0012::1")).toBe("2001:0db8:abcd:0012::/64");
       expect(normalizeRateLimitKey("[2001:DB8:ABCD:12:ffff::99%eth0]")).toBe("2001:0db8:abcd:0012::/64");
       expect(normalizeRateLimitKey("2001:DB8:ABCD:12:ffff::99%eth0")).toBe("2001:0db8:abcd:0012::/64");
-      expect(normalizeRateLimitKey("::ffff:192.0.2.1")).toBe("0000:0000:0000:0000::/64");
+      expect(normalizeRateLimitKey("::ffff:192.0.2.1")).toBe("192.0.2.1");
+      expect(normalizeRateLimitKey("::ffff:192.0.2.2")).toBe("192.0.2.2");
+      expect(normalizeRateLimitKey("64:ff9b::192.0.2.1")).toBe("nat64:192.0.2.1");
+      expect(normalizeRateLimitKey("::1")).toBe("::1");
 
       let sawUnsub429 = false;
       for (let i = 0; i < 12; i += 1) {
@@ -1532,6 +1541,340 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
         expect(failRes.status).toBe(403);
       }
       expect(sawUnsub429).toBe(true);
+    });
+  });
+
+  describe("6. Security Audit Remediations (SEC-01 – SEC-09)", () => {
+    it("SEC-02: scrubs Base64/QP .eml inner parts, strips List-Unsubscribe/internal headers, unfolds .ics, redacts unsubscribe links, and scrubs filenames", async () => {
+      const alias = await createAlias("eml-sec02");
+      const raEmail = await createReverseAlias(alias.id, "partner@vendor.example");
+      const ccRaEmail = await createReverseAlias(alias.id, "cc@vendor.example");
+      const unsubToken = await signUnsubscribeToken(env.ADMIN_API_KEY, alias.id, 1);
+      const unsubUrl = `https://freelay.example.com/api/unsubscribe/${unsubToken}`;
+
+      const innerHtml = `<p>Contact Alex Rivera at <a href="mailto:o.w.n.e.r+inner@googlemail.com">owner@gmail.com</a> or <a href="${unsubUrl}">Unsub</a>. CC: ${ccRaEmail}</p>`;
+      const innerText = `Plain inner owner+txt@gmail.com and Alex Rivera and ${unsubUrl}`;
+
+      const nestedEml = [
+        "Authentication-Results: mx.cloudflare.net; dmarc=pass",
+        "Received: from internal.mx.example by gmail.com",
+        "DKIM-Signature: v=1; a=rsa-sha256; d=gmail.com; b=secret",
+        `List-Unsubscribe: <${unsubUrl}>`,
+        "List-Unsubscribe-Post: List-Unsubscribe=One-Click",
+        "From: Alex Rivera <owner@gmail.com>",
+        `To: ${raEmail}`,
+        "Subject: Inner secret for owner@gmail.com",
+        "Message-ID: <internal-nested@mail.gmail.com>",
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/alternative; boundary="inner-alt-01"',
+        "",
+        "--inner-alt-01",
+        "Content-Type: text/plain; charset=UTF-8",
+        "Content-Transfer-Encoding: base64",
+        "",
+        toBase64(innerText),
+        "--inner-alt-01",
+        "Content-Type: text/html; charset=UTF-8",
+        "Content-Transfer-Encoding: quoted-printable",
+        "",
+        innerHtml.replace(/@/g, "=40").replace(/=/g, "=3D").replace(/=3D40/g, "=40"),
+        "--inner-alt-01--",
+        "",
+      ].join("\r\n");
+
+      const foldedIcs = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "ORGANIZER;CN=Alex",
+        " Rivera:mailto:owner+cal",
+        " @gmail.com",
+        `ATTENDEE:mailto:${ccRaEmail}`,
+        "END:VEVENT",
+        "END:VCALENDAR",
+      ].join("\r\n");
+
+      const boundary = "sec02-mixed-01";
+      const rawMime = [
+        "Authentication-Results: mx.cloudflare.net; spf=pass; dkim=pass header.d=gmail.com header.i=owner@gmail.com; dmarc=pass header.from=gmail.com",
+        "From: Alex Rivera <owner@gmail.com>",
+        `To: ${raEmail}`,
+        "Subject: Forwarding attachment probe",
+        "MIME-Version: 1.0",
+        `Content-Type: multipart/mixed; boundary="${boundary}"`,
+        "",
+        `--${boundary}`,
+        "Content-Type: text/plain; charset=UTF-8",
+        "",
+        `See attached. Do not leak ${unsubUrl}`,
+        `--${boundary}`,
+        `Content-Type: application/octet-stream; name="reply-owner@gmail.com.eml"`,
+        `Content-Disposition: attachment; filename="reply-owner@gmail.com.eml"`,
+        "Content-Transfer-Encoding: base64",
+        "",
+        toBase64(nestedEml),
+        `--${boundary}`,
+        'Content-Type: application/octet-stream; name="invite-Alex.ics"',
+        'Content-Disposition: attachment; filename="invite-Alex.ics"',
+        "Content-Transfer-Encoding: base64",
+        "",
+        toBase64(foldedIcs),
+        `--${boundary}--`,
+        "",
+      ].join("\r\n");
+
+      const { message, rejectReasons } = createForwardableEmailMessage({
+        from: "owner@gmail.com",
+        to: raEmail,
+        rawMime,
+      });
+      const mock = createMockEmailSender();
+      const ctx = createExecutionContext();
+      await handleEmail(message, env, ctx, mock.sender);
+      await waitOnExecutionContext(ctx);
+
+      expect(rejectReasons).toEqual([]);
+      expect(mock.sent).toHaveLength(1);
+      const sent = mock.sent[0];
+
+      expect(sent.text).not.toContain(unsubToken);
+      expect(sent.text).toContain("[redacted-unsubscribe-link]");
+
+      expect(sent.attachments).toHaveLength(2);
+      const emlAtt = sent.attachments![0];
+      const icsAtt = sent.attachments![1];
+
+      expect(emlAtt.filename).not.toContain("owner@gmail.com");
+      expect(emlAtt.filename).toContain(alias.email);
+      expect(icsAtt.filename).not.toContain("Alex");
+
+      const decoder = new TextDecoder();
+      const scrubbedEmlText = decoder.decode(emlAtt.content as Uint8Array);
+      expect(scrubbedEmlText).not.toMatch(/owner|googlemail|Alex Rivera|List-Unsubscribe|Received:|DKIM-Signature:|mail\.gmail\.com/i);
+      expect(scrubbedEmlText).not.toContain(unsubToken);
+      expect(scrubbedEmlText).not.toContain(raEmail);
+      expect(scrubbedEmlText).not.toContain(ccRaEmail);
+      expect(scrubbedEmlText).toContain(alias.email);
+      expect(scrubbedEmlText).toContain("partner@vendor.example");
+      expect(scrubbedEmlText).toContain("cc@vendor.example");
+      expect(scrubbedEmlText).toContain("[redacted-unsubscribe-link]");
+
+      const scrubbedIcsText = decoder.decode(icsAtt.content as Uint8Array);
+      expect(scrubbedIcsText).not.toMatch(/owner@gmail\.com|Alex Rivera/i);
+      expect(scrubbedIcsText).not.toContain(ccRaEmail);
+      expect(scrubbedIcsText).toContain(`mailto:${alias.email}`);
+      expect(scrubbedIcsText).toContain("mailto:cc@vendor.example");
+    });
+
+    it("SEC-03 & SEC-04: rejects HTML-unsafe external local-parts, escapes HTML substitutions, preserves visible [/freelay-notice], and scrubs NBSP names", async () => {
+      const cfg = parseConfig(env);
+      expect(
+        isRoutableExternalAddress('x"><a/href=https://evil.example>@attacker.example', cfg),
+      ).toBe(false);
+      expect(isRoutableExternalAddress("a,b@attacker.example", cfg)).toBe(false);
+      expect(isRoutableExternalAddress("o'connor+team@vendor.example", cfg)).toBe(true);
+
+      const alias = await createAlias("banner-sec04");
+      const raEmail = await createReverseAlias(alias.id, "o'connor&team@vendor.example");
+      const ccRaEmail = await createReverseAlias(alias.id, "alex&co@vendor.example");
+
+      // Inbound HTML-only email generates banner with visible [/freelay-notice] (no display:none)
+      const inboundHtmlOnly = buildRawMimeMessage({
+        authResultsHeaders: ["mx.cloudflare.net; spf=fail; dkim=none; dmarc=fail"],
+        from: "Sender <sender@attacker.example>",
+        to: alias.email,
+        subject: "HTML only banner check",
+        htmlBody: "<p>Hello</p>",
+      });
+      {
+        const { message } = createForwardableEmailMessage({
+          from: "sender@attacker.example",
+          to: alias.email,
+          rawMime: inboundHtmlOnly,
+        });
+        const mock = createMockEmailSender();
+        const ctx = createExecutionContext();
+        await handleEmail(message, env, ctx, mock.sender);
+        await waitOnExecutionContext(ctx);
+        expect(mock.sent).toHaveLength(1);
+        expect(mock.sent[0].html).toContain("[/freelay-notice]");
+        expect(mock.sent[0].html).not.toContain("display:none");
+      }
+
+      // Outbound reply strips orphan quoted [freelay-notice], <strong style=...> banners, Unicode NBSP names, and HTML-escapes &/' emails
+      const replyMime = buildRawMimeMessage({
+        authResultsHeaders: [
+          "mx.cloudflare.net; spf=pass; dkim=pass header.d=gmail.com header.i=owner@gmail.com; dmarc=pass header.from=gmail.com",
+        ],
+        from: "owner@gmail.com",
+        to: raEmail,
+        subject: "Re: HTML quote probe",
+        textBody: [
+          `Reply from Alex\u00a0Rivera and Alex\u202fRivera.`,
+          "> [freelay-notice]",
+          "> Warning: Sender failed SPF/DKIM/DMARC verification.",
+          `> CC reverse-aliases: other@partner.example -> ${ccRaEmail}`,
+          "",
+          "Actual quoted body.",
+        ].join("\n"),
+        htmlBody: [
+          `<p>Signed, Alex\u00a0Rivera. CC: ${ccRaEmail}</p>`,
+          `<div style="padding:10px"><strong style="color:red">[freelay-notice]</strong><br>Leaked notice</div>`,
+          "<p>Keep this.</p>",
+        ].join("\n"),
+      });
+      {
+        const { message } = createForwardableEmailMessage({
+          from: "owner@gmail.com",
+          to: raEmail,
+          rawMime: replyMime,
+        });
+        const mock = createMockEmailSender();
+        const ctx = createExecutionContext();
+        await handleEmail(message, env, ctx, mock.sender);
+        await waitOnExecutionContext(ctx);
+        expect(mock.sent).toHaveLength(1);
+        const sent = mock.sent[0];
+        expect(sent.text).not.toContain("[freelay-notice]");
+        expect(sent.text).not.toContain("Warning: Sender failed");
+        expect(sent.text).not.toMatch(/Rivera/);
+        expect(sent.text).toContain("Actual quoted body.");
+        expect(sent.html).not.toContain("Leaked notice");
+        expect(sent.html).not.toMatch(/Rivera/);
+        expect(sent.html).toContain("alex&amp;co@vendor.example");
+        expect(sent.html).toContain("Keep this.");
+      }
+    });
+
+    it("SEC-05 & SEC-07: blocks cross-origin POST /login without burning AUTH_LIMITER, rate-limits forged GET / cookies, and rejects placeholder secrets", async () => {
+      // 1. Placeholder & low-diversity secrets fail validation
+      expect(isWeakOrPlaceholderSecret("replace-with-random-64-hex-admin-secret")).toBe(true);
+      expect(isWeakOrPlaceholderSecret("<generate-with-openssl-rand-hex-32>")).toBe(true);
+      expect(isWeakOrPlaceholderSecret("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).toBe(true);
+      expect(
+        validateSecretConfiguration({
+          ADMIN_API_KEY: "replace-with-random-64-hex-admin-secret",
+          BITWARDEN_API_KEY: env.BITWARDEN_API_KEY,
+        }).valid,
+      ).toBe(false);
+
+      // 2. Cross-origin POST /login returns 403 without exhausting victim IP AUTH_LIMITER
+      const victimIp = "203.0.113.150";
+      for (let i = 0; i < 12; i += 1) {
+        const crossOriginRes = await exports.default.fetch(`${BASE_URL}/login`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            Origin: "https://evil.example",
+            "CF-Connecting-IP": victimIp,
+          },
+          body: "api_key=wrong",
+        });
+        expect(crossOriginRes.status).toBe(403);
+      }
+
+      const validSameOriginLogin = await exports.default.fetch(`${BASE_URL}/login`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: BASE_URL,
+          "CF-Connecting-IP": victimIp,
+        },
+        body: JSON.stringify({ api_key: env.ADMIN_API_KEY }),
+      });
+      expect(validSameOriginLogin.status).toBe(200);
+
+      // 3. Forged cookies on GET / clear the cookie and enforce AUTH_LIMITER 429
+      const uiAttackerIp = "203.0.113.151";
+      let sawGet429 = false;
+      for (let i = 0; i < 12; i += 1) {
+        const res = await exports.default.fetch(`${BASE_URL}/`, {
+          headers: {
+            Cookie: "__Host-freelay_session=v2.1.9999999999.0123456789abcdef." + "0".repeat(64),
+            "CF-Connecting-IP": uiAttackerIp,
+          },
+        });
+        if (res.status === 429) {
+          sawGet429 = true;
+          break;
+        }
+        expect(res.status).toBe(200);
+        expect(res.headers.get("Set-Cookie")).toContain("Max-Age=0");
+      }
+      expect(sawGet429).toBe(true);
+    });
+
+    it("SEC-06, SEC-08 & SEC-09: enforces Flow A DKIM header.i, duplicate clause fail-closed, atomic tombstones, cascade delete, and 404 headers", async () => {
+      // 1. Flow A DKIM header.i mismatch marks [UNVERIFIED]
+      const alias = await createAlias("dkim-i-probe");
+      const mismatchedHeaderIRaw = buildRawMimeMessage({
+        authResultsHeaders: [
+          "mx.cloudflare.net; spf=fail; dkim=pass header.d=shared.example header.i=mallory@shared.example; dmarc=pass header.from=shared.example",
+        ],
+        from: "Support <support@shared.example>",
+        to: alias.email,
+        subject: "Shared provider spoof",
+        textBody: "Hi",
+      });
+      {
+        const { message } = createForwardableEmailMessage({
+          from: "mallory@shared.example",
+          to: alias.email,
+          rawMime: mismatchedHeaderIRaw,
+        });
+        const mock = createMockEmailSender();
+        const ctx = createExecutionContext();
+        await handleEmail(message, env, ctx, mock.sender);
+        await waitOnExecutionContext(ctx);
+        expect(mock.sent).toHaveLength(1);
+        expect((mock.sent[0].from as { name: string }).name).toMatch(/^\[UNVERIFIED\] /);
+      }
+
+      // 2. Duplicate dmarc= / spf= clauses fail closed in parseTopAuthenticationResults
+      const dupAuth = parseTopAuthenticationResults([
+        {
+          key: "Authentication-Results",
+          value:
+            "mx.cloudflare.net; spf=pass smtp.mailfrom=a.example; spf=fail; dmarc=fail header.from=victim.example; dmarc=pass",
+        },
+      ]);
+      expect(dupAuth.spf).toBe("fail");
+      expect(dupAuth.dmarc).toBe("fail");
+      expect(dupAuth.dmarcDomain).toBeNull();
+
+      // 3. Atomic tombstone guard in getOrCreateCatchAllAlias + explicit reverse_aliases delete cascade
+      const repo = new FreelayRepository(env.DB);
+      const doomed = await createAlias("atomic-tomb");
+      await createReverseAlias(doomed.id, "contact@partner.example");
+
+      const delRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases/${doomed.id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` },
+      });
+      expect(delRes.status).toBe(200);
+
+      const childRows = await env.DB.prepare(
+        "SELECT id FROM reverse_aliases WHERE alias_id = ?",
+      )
+        .bind(doomed.id)
+        .all();
+      expect(childRows.results).toHaveLength(0);
+
+      const atomicCatchAll = await repo.getOrCreateCatchAllAlias({
+        localPart: "atomic-tomb",
+        domain: "mail.example.com",
+        note: "Should be blocked",
+        sourceHostname: "catch-all",
+      });
+      expect(atomicCatchAll).toBeNull();
+
+      // 4. Unmatched 404 responses carry baseline security headers
+      const notFoundRes = await exports.default.fetch(`${BASE_URL}/nonexistent-route`);
+      expect(notFoundRes.status).toBe(404);
+      expect(notFoundRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(notFoundRes.headers.get("Cache-Control")).toBe("no-store");
+      expect(notFoundRes.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(notFoundRes.headers.get("X-Frame-Options")).toBe("DENY");
     });
   });
 });

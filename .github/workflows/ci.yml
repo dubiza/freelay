@@ -19,7 +19,9 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm rebuild esbuild workerd
-      - run: npm audit --audit-level=high
+      - run: npm audit --audit-level=moderate
+      - name: Verify wrangler.jsonc retains placeholder config
+        run: node -e 'const fs=require("fs"); const cfg=JSON.parse(fs.readFileSync("wrangler.jsonc","utf8")); if(cfg.d1_databases?.[0]?.database_id!=="00000000-0000-0000-0000-000000000000") throw new Error("Real D1 database_id committed"); if(cfg.vars?.ALIAS_DOMAIN!=="mail.example.com" || cfg.vars?.PUBLIC_BASE_URL!=="https://freelay.example.com") throw new Error("Non-placeholder domain committed");'
       - run: npm run typegen
       - run: npm run typecheck
       - run: npm test

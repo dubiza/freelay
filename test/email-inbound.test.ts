@@ -400,10 +400,11 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
     expect(sent.html).toContain(ccRaEmail);
   });
 
-  it("executes zero-loss message.forward(OWNER_EMAIL) fallback when rawSize exceeds 15 MB or EmailSender throws", async () => {
+  it("fails closed by default on >15 MB / send failures, retries body-only on attachment error, and dispatches threaded warnings when ALLOW_RAW_FORWARD_FALLBACK=true", async () => {
     await createTestAlias("heavy");
+    const fallbackEnv = { ...env, ALLOW_RAW_FORWARD_FALLBACK: "true" } as unknown as Env;
 
-    // 1. >15 MB rawSize guard forwards raw message and dispatches [freelay Security Warning]
+    // 1. Default ALLOW_RAW_FORWARD_FALLBACK=false rejects >15 MB without calling message.forward()
     {
       const { message, forwards, rejectReasons } = createForwardableEmailMessage({
         from: "sender@vendor.example",
@@ -417,6 +418,26 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
       await handleEmail(message, env, ctx, mock.sender);
       await waitOnExecutionContext(ctx);
 
+      expect(forwards).toEqual([]);
+      expect(mock.sent).toEqual([]);
+      expect(rejectReasons).toEqual(["Message exceeds 15 MB relay limit"]);
+    }
+
+    // 2. Opt-in ALLOW_RAW_FORWARD_FALLBACK=true forwards >15 MB and threads [freelay Security Warning]
+    {
+      const { message, forwards, rejectReasons } = createForwardableEmailMessage({
+        from: "sender@vendor.example",
+        to: "heavy@mail.example.com",
+        headers: { "Message-ID": "<huge-inbound-1@vendor.example>" },
+        rawMime: "Subject: Huge file\r\n\r\nPlaceholder",
+        rawSize: 15_728_641,
+      });
+      const mock = createMockEmailSender();
+      const ctx = createExecutionContext();
+
+      await handleEmail(message, fallbackEnv, ctx, mock.sender);
+      await waitOnExecutionContext(ctx);
+
       expect(rejectReasons).toEqual([]);
       expect(forwards).toHaveLength(1);
       expect(forwards[0].rcptTo).toBe(env.OWNER_EMAIL);
@@ -426,13 +447,15 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
       expect(mock.sent).toHaveLength(1);
       expect(mock.sent[0].to).toBe(env.OWNER_EMAIL);
       expect(mock.sent[0].subject).toBe(
-        "[freelay Security Warning] Large email forwarded directly to heavy@mail.example.com",
+        "[freelay Security Warning] Raw email forwarded directly to heavy@mail.example.com",
       );
       expect(mock.sent[0].headers?.["X-Relay-Processed"]).toBe("inbound");
+      expect(mock.sent[0].headers?.["In-Reply-To"]).toBe("<huge-inbound-1@vendor.example>");
+      expect(mock.sent[0].headers?.["References"]).toBe("<huge-inbound-1@vendor.example>");
       expect(mock.sent[0].text).toContain("do NOT click Reply or Unsubscribe");
     }
 
-    // 2. EmailSender throws -> falls back to message.forward(OWNER_EMAIL)
+    // 3. Attachment-only send error retries body-only with ra_ intact (no raw forward needed)
     {
       const rawMime = buildInboundMultipartFixture({
         aliasEmail: "heavy@mail.example.com",
@@ -442,20 +465,56 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
         to: "heavy@mail.example.com",
         rawMime,
       });
-      const mock = createMockEmailSender(() => {
-        throw new Error("Simulated send failure");
+      const mock = createMockEmailSender((payload) => {
+        if (payload.attachments && payload.attachments.length > 0) {
+          throw new Error("Simulated attachment rejection");
+        }
       });
       const ctx = createExecutionContext();
 
-      await handleEmail(message, env, ctx, mock.sender);
+      await handleEmail(message, fallbackEnv, ctx, mock.sender);
       await waitOnExecutionContext(ctx);
 
       expect(rejectReasons).toEqual([]);
-      expect(mock.sent).toHaveLength(1);
+      expect(forwards).toEqual([]);
+      expect(mock.sent).toHaveLength(2);
+      expect(mock.sent[1].attachments).toBeUndefined();
+      expect(mock.sent[1].replyTo).toMatch(/^ra_[a-f0-9]{32}@mail\.example\.com$/);
+      expect(mock.sent[1].text).toContain("2 attachment(s) could not be relayed and were omitted.");
+    }
+
+    // 4. Total EmailSender failure with ALLOW_RAW_FORWARD_FALLBACK=true falls back and dispatches threaded warning
+    {
+      const rawMime = buildInboundMultipartFixture({
+        aliasEmail: "heavy@mail.example.com",
+        messageId: "<send-err-1@vendor.example.org>",
+      });
+      const { message, forwards, rejectReasons } = createForwardableEmailMessage({
+        from: "billing@vendor.example.org",
+        to: "heavy@mail.example.com",
+        rawMime,
+      });
+      const mock = createMockEmailSender((payload) => {
+        if (!payload.subject.startsWith("[freelay Security Warning]")) {
+          throw new Error("Simulated send failure");
+        }
+      });
+      const ctx = createExecutionContext();
+
+      await handleEmail(message, fallbackEnv, ctx, mock.sender);
+      await waitOnExecutionContext(ctx);
+
+      expect(rejectReasons).toEqual([]);
       expect(forwards).toHaveLength(1);
       expect(forwards[0].rcptTo).toBe(env.OWNER_EMAIL);
       expect(forwards[0].headers?.get("X-Relay-Fallback")).toBe("send-error");
       expect(forwards[0].headers?.get("X-Relay-Alias")).toBe("heavy@mail.example.com");
+
+      const warning = mock.sent.find((s) =>
+        s.subject.startsWith("[freelay Security Warning]"),
+      );
+      expect(warning).toBeDefined();
+      expect(warning?.headers?.["In-Reply-To"]).toBe("<send-err-1@vendor.example.org>");
     }
   });
 

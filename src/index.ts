@@ -3,12 +3,14 @@ import { registerBitwardenRoutes } from "./api/bitwarden";
 import { registerManagementRoutes } from "./api/management";
 import {
   applyUiSecurityHeaders,
+  buildClearSessionCookie,
+  checkAuthRateLimit,
   isLoopbackHostname,
   jsonError,
   parseSessionCookie,
 } from "./api/middleware";
 import { registerUnsubscribeRoutes } from "./api/unsubscribe";
-import { logStructured, parseConfig } from "./config";
+import { logStructured, parseConfig, validateSecretConfiguration } from "./config";
 import { FreelayRepository } from "./db/repository";
 import { handleBounceQueue } from "./services/bounce-handler";
 import { generateCspNonce, verifySessionToken } from "./services/crypto";
@@ -28,6 +30,8 @@ app.use("*", async (c, next) => {
         headers: {
           Location: `https://${reqUrl.host}${reqUrl.pathname}${reqUrl.search}`,
           "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
         },
       });
     }
@@ -43,13 +47,17 @@ app.use("*", async (c, next) => {
     );
   }
 
-  if (
-    reqUrl.pathname.startsWith("/api/") ||
-    reqUrl.pathname === "/login" ||
-    reqUrl.pathname === "/logout"
-  ) {
+  if (!c.res.headers.has("X-Content-Type-Options")) {
     c.res.headers.set("X-Content-Type-Options", "nosniff");
+  }
+  if (!c.res.headers.has("Cache-Control")) {
     c.res.headers.set("Cache-Control", "no-store");
+  }
+  if (!c.res.headers.has("Referrer-Policy")) {
+    c.res.headers.set("Referrer-Policy", "no-referrer");
+  }
+  if (!c.res.headers.has("Content-Security-Policy") && !c.res.headers.has("X-Frame-Options")) {
+    c.res.headers.set("X-Frame-Options", "DENY");
   }
 });
 
@@ -63,19 +71,36 @@ app.onError((err, c) => {
 });
 
 app.get("/", async (c) => {
+  const secretCheck = validateSecretConfiguration(c.env);
+  if (!secretCheck.valid) {
+    logStructured("error", "auth_misconfigured", {
+      reason: secretCheck.reason,
+      path: "/",
+    });
+    return jsonError(500, "Server authentication misconfigured");
+  }
+
   const config = parseConfig(c.env);
   const sessionToken = parseSessionCookie(
     c.req.header("Cookie") ?? null,
     c.req.url,
   );
   const expectedEpoch = await new FreelayRepository(c.env.DB).getSessionEpoch();
-  const authenticated = Boolean(
-    sessionToken &&
-      config.hmacSecret &&
-      (await verifySessionToken(config.hmacSecret, sessionToken, {
-        expectedEpoch,
-      })),
-  );
+  let authenticated = false;
+  let clearInvalidCookie = false;
+
+  if (sessionToken) {
+    authenticated = await verifySessionToken(config.hmacSecret, sessionToken, {
+      expectedEpoch,
+    });
+    if (!authenticated) {
+      const rateLimited = await checkAuthRateLimit(c.req.raw, c.env);
+      if (rateLimited) {
+        return rateLimited;
+      }
+      clearInvalidCookie = true;
+    }
+  }
 
   const isHttps = new URL(c.req.url).protocol === "https:";
   const nonce = generateCspNonce();
@@ -83,6 +108,9 @@ app.get("/", async (c) => {
     "Content-Type": "text/html; charset=utf-8",
   });
   applyUiSecurityHeaders(headers, nonce, isHttps);
+  if (clearInvalidCookie) {
+    headers.set("Set-Cookie", buildClearSessionCookie(c.req.url));
+  }
 
   const htmlBody = renderDashboardHtml({
     authenticated,

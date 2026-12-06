@@ -1,5 +1,5 @@
 import type { Hono } from "hono";
-import { MIN_SECRET_LENGTH } from "../config";
+import { MIN_SECRET_LENGTH, isWeakOrPlaceholderSecret } from "../config";
 import { FreelayRepository } from "../db/repository";
 import {
   generateCspNonce,
@@ -9,12 +9,22 @@ import { renderUnsubscribeHtml } from "../ui/dashboard";
 import { applyUiSecurityHeaders, checkAuthRateLimit } from "./middleware";
 
 /**
- * Resolves the dedicated HMAC secret (or fallback admin key) if it satisfies the minimum length floor.
+ * Resolves the dedicated HMAC secret (or fallback admin key) if it satisfies the minimum
+ * length floor and non-placeholder validation.
  */
 function resolveUnsubscribeSecret(env: Env): string | null {
-  const hmacSecret =
-    (env.HMAC_SECRET || "").trim() || (env.ADMIN_API_KEY || "").trim();
-  return hmacSecret.length >= MIN_SECRET_LENGTH ? hmacSecret : null;
+  const dedicatedHmac = (env.HMAC_SECRET || "").trim();
+  if (dedicatedHmac) {
+    return dedicatedHmac.length >= MIN_SECRET_LENGTH &&
+      !isWeakOrPlaceholderSecret(dedicatedHmac)
+      ? dedicatedHmac
+      : null;
+  }
+
+  const adminKey = (env.ADMIN_API_KEY || "").trim();
+  return adminKey.length >= MIN_SECRET_LENGTH && !isWeakOrPlaceholderSecret(adminKey)
+    ? adminKey
+    : null;
 }
 
 /**

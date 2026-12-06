@@ -3,6 +3,17 @@ import type { BounceQueueHandler } from "../types";
 import { CloudflareEmailSender } from "./cloudflare-sender";
 import { escapeHtml, sanitizeSubject } from "./email-router";
 
+const MAX_DIAGNOSTIC_CHARS = 500;
+const MAX_SMTP_STATUS_CHARS = 100;
+
+function sanitizeDiagnostic(raw: string, maxChars: number): string {
+  return raw
+    .replace(/[\r\n\0]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxChars);
+}
+
 const HANDLED_EVENT_TYPES = new Set([
   "cf.email.sending.message.bounced",
   "cf.email.sending.message.complained",
@@ -55,26 +66,35 @@ export const handleBounceQueue: BounceQueueHandler = async (batch, env, _ctx, se
           ? "Soft Bounce"
           : "Hard Bounce";
 
-    const aliasUsed = payload.sender || "(Unknown)";
-    const originalSubject = payload.subject || "(Unknown)";
+    const aliasUsed = sanitizeDiagnostic(payload.sender || "(Unknown)", 320);
+    const originalSubject = sanitizeDiagnostic(payload.subject || "(Unknown)", 250);
     const reason =
-      payload.bounce?.reason ||
-      payload.delivery?.smtpResponse ||
-      "Unspecified SMTP failure";
-    const smtpStatus = [
-      payload.delivery?.smtpStatusCode,
-      payload.delivery?.smtpEnhancedStatusCode,
-    ]
-      .filter((part): part is string => Boolean(part))
-      .join(" ");
-    const timestamp = event.metadata?.eventTimestamp || new Date().toISOString();
+      sanitizeDiagnostic(
+        payload.bounce?.reason ||
+          payload.delivery?.smtpResponse ||
+          "Unspecified SMTP failure",
+        MAX_DIAGNOSTIC_CHARS,
+      ) || "Unspecified SMTP failure";
+    const smtpStatus = sanitizeDiagnostic(
+      [
+        payload.delivery?.smtpStatusCode,
+        payload.delivery?.smtpEnhancedStatusCode,
+      ]
+        .filter((part): part is string => Boolean(part))
+        .join(" "),
+      MAX_SMTP_STATUS_CHARS,
+    );
+    const timestamp = sanitizeDiagnostic(
+      event.metadata?.eventTimestamp || new Date().toISOString(),
+      64,
+    );
 
     const textLines = [
       `Event: ${eventLabel}`,
       `Alias Used: ${aliasUsed}`,
       `Failed Recipient: ${recipient}`,
       `Original Subject: ${originalSubject}`,
-      `Reason: ${reason}`,
+      `Reason (remote server diagnostic): ${reason}`,
       ...(smtpStatus ? [`SMTP Status: ${smtpStatus}`] : []),
       `Timestamp: ${timestamp}`,
     ];
@@ -87,9 +107,9 @@ export const handleBounceQueue: BounceQueueHandler = async (batch, env, _ctx, se
       `<li><strong>Alias Used:</strong> ${escapeHtml(aliasUsed)}</li>`,
       `<li><strong>Failed Recipient:</strong> ${escapeHtml(recipient)}</li>`,
       `<li><strong>Original Subject:</strong> ${escapeHtml(originalSubject)}</li>`,
-      `<li><strong>Reason:</strong> ${escapeHtml(reason)}</li>`,
+      `<li><strong>Reason (remote server diagnostic):</strong> <code>${escapeHtml(reason)}</code></li>`,
       ...(smtpStatus
-        ? [`<li><strong>SMTP Status:</strong> ${escapeHtml(smtpStatus)}</li>`]
+        ? [`<li><strong>SMTP Status:</strong> <code>${escapeHtml(smtpStatus)}</code></li>`]
         : []),
       `<li><strong>Timestamp:</strong> ${escapeHtml(timestamp)}</li>`,
       "</ul>",

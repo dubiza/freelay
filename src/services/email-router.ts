@@ -18,6 +18,7 @@ import { FreelayRepository } from "../db/repository";
 import type {
   AliasRecord,
   AppConfig,
+  DkimAuthResult,
   EmailRouteHandler,
   EmailSender,
   OutboundAttachment,
@@ -40,13 +41,19 @@ export const MAX_SUBJECT_CHARS = 998;
 /** Maximum number of MIME attachments forwarded by the relay per message. */
 export const MAX_ATTACHMENTS = 32;
 
-const SCRUBBABLE_ATTACHMENT_MIME_TYPES = new Set([
+const SCRUBBABLE_CALENDAR_VCARD_MIME_TYPES = new Set([
   "text/calendar",
   "application/ics",
+  "text/x-vcalendar",
   "text/vcard",
   "text/x-vcard",
-  "message/rfc822",
+  "text/directory",
 ]);
+
+const SCRUBBABLE_CALENDAR_VCARD_EXT_REGEX = /\.(?:ics|ical|ifb|vcs|vcf|vcard)$/i;
+const MIME_TYPE_TOKEN_REGEX = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/;
+const MAX_EML_DEPTH = 3;
+const MAX_ATTACHMENT_FILENAME_CHARS = 255;
 
 const PROTECTED_HEADERS = new Set([
   "x-relay-processed",
@@ -358,7 +365,16 @@ async function handleInboundFlow(
         sourceHostname: `rule:${matchedRule.pattern}`,
       });
     }
+
+    if (!alias) {
+      message.setReject("Address does not exist");
+      return;
+    }
   }
+
+  const headerMessageId = extractMessageIds(
+    message.headers.get("Message-ID") ?? undefined,
+  )[0];
 
   // Pre-stream 15 MB size guard protects the Worker heap with a safe raw-forward fallback.
   if (message.rawSize > config.maxParseBytes) {
@@ -374,6 +390,7 @@ async function handleInboundFlow(
       config,
       inboundSender,
       ctx,
+      originalMessageId: headerMessageId,
     });
     if (forwarded) {
       ctx.waitUntil(
@@ -406,6 +423,7 @@ async function handleInboundFlow(
       config,
       inboundSender,
       ctx,
+      originalMessageId: headerMessageId,
     });
     if (forwarded) {
       ctx.waitUntil(
@@ -421,6 +439,8 @@ async function handleInboundFlow(
   }
 
   const parsed = await PostalMime.parse(rawBuffer);
+  const originalMessageId =
+    extractMessageIds(parsed.messageId)[0] ?? headerMessageId;
 
   const { fromHeaderCount, fromMailboxes } = extractFromHeadersAndMailboxes(parsed);
   const primaryFrom = fromMailboxes[0];
@@ -433,8 +453,8 @@ async function handleInboundFlow(
   const effectiveSpfDomain = auth.spfDomain || envelopeFromDomain;
   const hasAlignedDkimPass =
     Boolean(fromDomain) &&
-    auth.dkim.some(
-      (entry) => entry.result === "pass" && isDomainAligned(entry.domain, fromDomain),
+    auth.dkim.some((entry) =>
+      isInboundDkimAligned(entry, fromAddress, fromDomain as string),
     );
   const hasAlignedSpfPass =
     Boolean(fromDomain) &&
@@ -555,9 +575,10 @@ async function handleInboundFlow(
     textBody = textBody && textBody.length > 0 ? `${textBanner}\n\n${textBody}` : textBanner;
 
     if (htmlBody && htmlBody.length > 0) {
-      // Embed dual id/data attributes plus [freelay-notice] markers so Gmail attribute stripping never breaks Flow B removal.
+      // Render [/freelay-notice] visibly in muted styling so Gmail's DOM-to-plaintext conversion
+      // preserves both delimiters alongside dual id/data-freelay-banner attributes.
       const htmlItems = bannerNotes.map((line) => escapeHtml(line)).join("<br>");
-      const htmlBanner = `<div id="freelay-banner" data-freelay-banner="1" style="padding:10px 12px;margin:0 0 12px 0;border:1px solid #d97706;background:#fef3c7;color:#1f2937;font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.4"><strong>[freelay-notice]</strong><br>${htmlItems}<span style="display:none">[/freelay-notice]</span></div>`;
+      const htmlBanner = `<div id="freelay-banner" data-freelay-banner="1" style="padding:10px 12px;margin:0 0 12px 0;border:1px solid #d97706;background:#fef3c7;color:#1f2937;font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.4"><strong>[freelay-notice]</strong><br>${htmlItems}<br><span style="font-size:11px;color:#92400e">[/freelay-notice]</span></div>`;
       htmlBody = `${htmlBanner}\n${htmlBody}`;
     }
   }
@@ -627,18 +648,47 @@ async function handleInboundFlow(
     await inboundSender.send(sendPayload);
     delivered = true;
   } catch (err) {
-    logStructured("warn", "inbound_send_fallback", {
+    logStructured("warn", "inbound_send_error", {
       aliasId: alias.id,
+      hasAttachments: attachments.length > 0,
       error: err instanceof Error ? err.message : String(err),
     });
-    delivered = await forwardInboundFallback({
-      reason: "send-error",
-      message,
-      alias,
-      config,
-      inboundSender,
-      ctx,
-    });
+
+    // Retry body-only before considering raw-forward fallback so malformed attachments never
+    // silently strip ra_ reverse-aliases, List-Unsubscribe stripping, or [UNVERIFIED] warnings.
+    if (attachments.length > 0) {
+      const omittedAttachmentNote = `Note: ${attachments.length} attachment(s) could not be relayed and were omitted.`;
+      const retryPayload: SendEmailPayload = {
+        ...sendPayload,
+        text: prependPlainNoticeBlock(sendPayload.text, omittedAttachmentNote),
+      };
+      delete retryPayload.attachments;
+      if (sendPayload.html && sendPayload.html.length > 0) {
+        retryPayload.html = prependHtmlNoticeBlock(sendPayload.html, omittedAttachmentNote);
+      }
+
+      try {
+        await inboundSender.send(retryPayload);
+        delivered = true;
+      } catch (retryErr) {
+        logStructured("warn", "inbound_attachment_strip_retry_failed", {
+          aliasId: alias.id,
+          error: retryErr instanceof Error ? retryErr.message : String(retryErr),
+        });
+      }
+    }
+
+    if (!delivered) {
+      delivered = await forwardInboundFallback({
+        reason: "send-error",
+        message,
+        alias,
+        config,
+        inboundSender,
+        ctx,
+        originalMessageId,
+      });
+    }
   }
 
   if (!delivered) {
@@ -670,6 +720,7 @@ async function forwardInboundFallback(opts: {
   config: AppConfig;
   inboundSender: EmailSender;
   ctx: ExecutionContext;
+  originalMessageId?: string;
 }): Promise<boolean> {
   if (!opts.config.allowRawForwardFallback || !opts.message.canBeForwarded) {
     logStructured("warn", "inbound_fallback_rejected", {
@@ -704,47 +755,57 @@ async function forwardInboundFallback(opts: {
     return false;
   }
 
-  if (opts.reason === "size-limit") {
-    const warningText = [
-      `A message exceeding the 15 MB parsing limit was forwarded directly to your inbox for alias ${opts.alias.email}.`,
-      "",
-      "Security warning: Because messages over 15 MB bypass reverse-alias (ra_) rewriting, do NOT click Reply or Unsubscribe directly on that forwarded email.",
-      "Replying directly would reveal your personal email address instead of your alias.",
-    ].join("\n");
+  const reasonDescription =
+    opts.reason === "size-limit"
+      ? "A message exceeding the 15 MB parsing limit"
+      : "An inbound message that failed standard relay delivery";
 
-    const warningHtml = [
-      '<div style="font-family:system-ui,-apple-system,sans-serif;line-height:1.5;color:#111">',
-      "<p><strong>freelay Security Warning</strong></p>",
-      `<p>A message exceeding the 15 MB parsing limit was forwarded directly to your inbox for alias <strong>${escapeHtml(opts.alias.email)}</strong>.</p>`,
-      "<p><strong>Do NOT click Reply or Unsubscribe directly on that large forwarded message.</strong> Messages over 15 MB bypass <code>ra_</code> reverse-alias rewriting, so replying directly would expose your personal email address.</p>",
-      "</div>",
-    ].join("\n");
+  const warningText = [
+    `${reasonDescription} was forwarded directly to your inbox for alias ${opts.alias.email}.`,
+    "",
+    "Security warning: Because raw-forwarded messages bypass reverse-alias (ra_) rewriting, SPF/DKIM/DMARC verification banners, and List-Unsubscribe stripping, do NOT click Reply or Unsubscribe directly on that forwarded email.",
+    "Replying or unsubscribing directly would reveal your personal email address instead of your alias.",
+  ].join("\n");
 
-    opts.ctx.waitUntil(
-      opts.inboundSender
-        .send({
-          from: {
-            email: `noreply@${opts.config.aliasDomain}`,
-            name: "freelay Security Warning",
-          },
-          to: opts.config.ownerEmail,
-          subject: sanitizeSubject(
-            `[freelay Security Warning] Large email forwarded directly to ${opts.alias.email}`,
-          ),
-          text: warningText,
-          html: warningHtml,
-          headers: {
-            "X-Relay-Processed": "inbound",
-          },
-        })
-        .catch((err) => {
-          logStructured("error", "inbound_size_warning_send_failed", {
-            aliasId: opts.alias.id,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }),
-    );
+  const warningHtml = [
+    '<div style="font-family:system-ui,-apple-system,sans-serif;line-height:1.5;color:#111">',
+    "<p><strong>freelay Security Warning</strong></p>",
+    `<p>${escapeHtml(reasonDescription)} was forwarded directly to your inbox for alias <strong>${escapeHtml(opts.alias.email)}</strong>.</p>`,
+    "<p><strong>Do NOT click Reply or Unsubscribe directly on that raw-forwarded message.</strong> Raw-forwarded messages bypass <code>ra_</code> reverse-alias rewriting, verification warnings, and <code>List-Unsubscribe</code> stripping, so replying or unsubscribing directly would expose your personal email address.</p>",
+    "</div>",
+  ].join("\n");
+
+  const warningHeaders: Record<string, string> = {
+    "X-Relay-Processed": "inbound",
+  };
+  if (opts.originalMessageId) {
+    warningHeaders["In-Reply-To"] = opts.originalMessageId.slice(0, MAX_SUBJECT_CHARS);
+    warningHeaders["References"] = opts.originalMessageId.slice(0, MAX_SUBJECT_CHARS);
   }
+
+  opts.ctx.waitUntil(
+    opts.inboundSender
+      .send({
+        from: {
+          email: `noreply@${opts.config.aliasDomain}`,
+          name: "freelay Security Warning",
+        },
+        to: opts.config.ownerEmail,
+        subject: sanitizeSubject(
+          `[freelay Security Warning] Raw email forwarded directly to ${opts.alias.email}`,
+        ),
+        text: warningText,
+        html: warningHtml,
+        headers: enforceHeaderBudget(warningHeaders, DEFAULT_HEADER_BUDGET_BYTES),
+      })
+      .catch((err) => {
+        logStructured("error", "inbound_fallback_warning_send_failed", {
+          aliasId: opts.alias.id,
+          reason: opts.reason,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }),
+  );
 
   return true;
 }
@@ -842,23 +903,47 @@ async function handleOutboundFlow(
   const ownerDomain = extractDomainFromEmail(config.ownerEmail);
 
   const { attachments } = mapAttachments(parsed.attachments);
-  const decodedScrubbableAttachments = new Map<number, string>();
+  const parsedScrubbableAttachments = new Map<
+    number,
+    | { kind: "calendar_or_vcard"; unfoldedText: string }
+    | { kind: "eml"; node: ParsedEmlNode }
+  >();
+
   for (let i = 0; i < attachments.length; i++) {
     const att = attachments[i];
-    const baseMime = att.type.split(";")[0].trim().toLowerCase();
-    if (SCRUBBABLE_ATTACHMENT_MIME_TYPES.has(baseMime)) {
-      const contentBytes = toUint8Array(att.content as ArrayBuffer | Uint8Array | string);
-      decodedScrubbableAttachments.set(i, textDecoder.decode(contentBytes));
+    const kind = classifyScrubbableAttachment(att);
+    if (!kind) {
+      continue;
+    }
+    const contentBytes = toUint8Array(att.content as ArrayBuffer | Uint8Array | string);
+    if (kind === "calendar_or_vcard") {
+      const rawText = textDecoder.decode(contentBytes);
+      parsedScrubbableAttachments.set(i, {
+        kind,
+        unfoldedText: unfoldCalendarOrVcard(rawText),
+      });
+    } else {
+      const node = await parseEmlTree(contentBytes, 0);
+      parsedScrubbableAttachments.set(i, { kind: "eml", node });
+    }
+  }
+
+  const tokenScanBodies: Array<string | undefined> = [
+    parsed.subject,
+    parsed.text,
+    parsed.html,
+    ...attachments.map((att) => att.filename),
+  ];
+  for (const entry of parsedScrubbableAttachments.values()) {
+    if (entry.kind === "calendar_or_vcard") {
+      tokenScanBodies.push(entry.unfoldedText);
+    } else {
+      collectEmlNodeBodies(entry.node, tokenScanBodies);
     }
   }
 
   const secondaryTokens = collectSecondaryReverseTokens(
-    [
-      parsed.subject,
-      parsed.text,
-      parsed.html,
-      ...decodedScrubbableAttachments.values(),
-    ],
+    tokenScanBodies,
     config.aliasDomain,
     reverseAlias.token,
   );
@@ -875,12 +960,35 @@ async function handleOutboundFlow(
     tokenMap,
   };
 
-  for (const [idx, decodedText] of decodedScrubbableAttachments.entries()) {
-    const scrubbedAttachmentText = scrubOutboundTextBody(decodedText, scrubCtx);
-    attachments[idx] = {
-      ...attachments[idx],
-      content: textEncoder.encode(scrubbedAttachmentText),
-    };
+  for (let i = 0; i < attachments.length; i++) {
+    const scrubbedFilename = scrubAttachmentFilename(
+      attachments[i].filename,
+      scrubCtx,
+    );
+    const entry = parsedScrubbableAttachments.get(i);
+    if (entry?.kind === "calendar_or_vcard") {
+      const scrubbedAttachmentText = scrubOutboundTextBody(
+        entry.unfoldedText,
+        scrubCtx,
+      );
+      attachments[i] = {
+        ...attachments[i],
+        filename: scrubbedFilename,
+        content: textEncoder.encode(scrubbedAttachmentText),
+      };
+    } else if (entry?.kind === "eml") {
+      const scrubbedEmlBytes = renderScrubbedEml(entry.node, scrubCtx, ownerDomain);
+      attachments[i] = {
+        ...attachments[i],
+        filename: scrubbedFilename,
+        content: scrubbedEmlBytes,
+      };
+    } else {
+      attachments[i] = {
+        ...attachments[i],
+        filename: scrubbedFilename,
+      };
+    }
   }
 
   let scrubbedText =
@@ -1005,6 +1113,72 @@ function verifyOutboundSenderAuth(parsed: Email, config: AppConfig): boolean {
   });
 }
 
+function isGmailFamilyDomain(domain: string): boolean {
+  const normalized = domain.trim().toLowerCase().replace(/\.+$/, "");
+  return (
+    normalized === "gmail.com" ||
+    normalized === "googlemail.com" ||
+    normalized.endsWith(".gmail.com") ||
+    normalized.endsWith(".googlemail.com")
+  );
+}
+
+/**
+ * Verifies inbound DKIM alignment against the visible `From` address and domain,
+ * checking both `header.d` and (when present) `header.i` per `SECURITY.md` guarantees.
+ */
+function isInboundDkimAligned(
+  entry: DkimAuthResult,
+  fromAddress: string,
+  fromDomain: string,
+): boolean {
+  if (entry.result !== "pass" || !isDomainAligned(entry.domain, fromDomain)) {
+    return false;
+  }
+
+  if (!entry.identity) {
+    return true;
+  }
+
+  const normId = normalizeEmailAddress(entry.identity);
+  const atIdx = normId.indexOf("@");
+  if (atIdx < 0 || atIdx !== normId.lastIndexOf("@")) {
+    return false;
+  }
+
+  const idLocal = normId.slice(0, atIdx).trim();
+  const idDomain = normId.slice(atIdx + 1).replace(/\.+$/, "");
+  if (!isDomainAligned(idDomain, fromDomain)) {
+    return false;
+  }
+
+  if (
+    idLocal.length > 0 &&
+    fromAddress &&
+    (idDomain === fromDomain ||
+      (isGmailFamilyDomain(idDomain) && isGmailFamilyDomain(fromDomain)))
+  ) {
+    return isOwnerEmail(normId, fromAddress);
+  }
+
+  return true;
+}
+
+function prependPlainNoticeBlock(
+  existingText: string | undefined,
+  line: string,
+): string {
+  const block = `[freelay-notice]\n${line}\n[/freelay-notice]`;
+  return existingText && existingText.length > 0
+    ? `${block}\n\n${existingText}`
+    : block;
+}
+
+function prependHtmlNoticeBlock(existingHtml: string, line: string): string {
+  const block = `<div id="freelay-banner" data-freelay-banner="1" style="padding:10px 12px;margin:0 0 12px 0;border:1px solid #d97706;background:#fef3c7;color:#1f2937;font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.4"><strong>[freelay-notice]</strong><br>${escapeHtml(line)}<br><span style="font-size:11px;color:#92400e">[/freelay-notice]</span></div>`;
+  return `${block}\n${existingHtml}`;
+}
+
 function buildInboundDisplayName(opts: {
   rawFromName: string;
   fromAddress: string;
@@ -1072,6 +1246,36 @@ function flattenAddresses(input: Address | Address[] | undefined): Mailbox[] {
   return flattened;
 }
 
+function sanitizeAttachmentFilename(raw: string | null | undefined): string {
+  const cleaned = (raw ?? "")
+    .replace(/[\x00-\x1f\x7f\\/]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_ATTACHMENT_FILENAME_CHARS)
+    .trim();
+  return cleaned || "attachment";
+}
+
+function sanitizeAttachmentMimeType(raw: string | undefined): string {
+  const base = (raw ?? "").split(";")[0].trim().toLowerCase();
+  return MIME_TYPE_TOKEN_REGEX.test(base) ? base : "application/octet-stream";
+}
+
+function sanitizeContentId(raw: string | undefined): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const stripped = raw.replace(/^<|>$/g, "").trim();
+  if (
+    !stripped ||
+    stripped.length > 254 ||
+    /[\x00-\x20\x7f<>]/.test(stripped)
+  ) {
+    return undefined;
+  }
+  return stripped;
+}
+
 function mapAttachments(attachments: Attachment[]): {
   attachments: OutboundAttachment[];
   omittedCount: number;
@@ -1080,15 +1284,15 @@ function mapAttachments(attachments: Attachment[]): {
   const omittedCount = Math.max(0, attachments.length - capped.length);
 
   const mapped = capped.map((att) => {
-    const cleanedCid = att.contentId?.replace(/^<|>$/g, "").trim();
+    const cleanedCid = sanitizeContentId(att.contentId);
     const wantsInline = att.disposition === "inline" || Boolean(cleanedCid);
     const disposition: "inline" | "attachment" =
-      wantsInline && cleanedCid && cleanedCid.length > 0 ? "inline" : "attachment";
+      wantsInline && cleanedCid ? "inline" : "attachment";
 
     const entry: OutboundAttachment = {
-      filename: att.filename || "attachment",
+      filename: sanitizeAttachmentFilename(att.filename),
       content: toUint8Array(att.content),
-      type: att.mimeType || "application/octet-stream",
+      type: sanitizeAttachmentMimeType(att.mimeType),
       disposition,
     };
 
@@ -1100,6 +1304,348 @@ function mapAttachments(attachments: Attachment[]): {
   });
 
   return { attachments: mapped, omittedCount };
+}
+
+type ScrubbableAttachmentKind = "eml" | "calendar_or_vcard";
+
+function classifyScrubbableAttachment(
+  att: Pick<OutboundAttachment, "type" | "filename">,
+): ScrubbableAttachmentKind | null {
+  const baseMime = att.type.split(";")[0].trim().toLowerCase();
+  const lowerName = att.filename.trim().toLowerCase();
+  if (baseMime === "message/rfc822" || lowerName.endsWith(".eml")) {
+    return "eml";
+  }
+  if (
+    SCRUBBABLE_CALENDAR_VCARD_MIME_TYPES.has(baseMime) ||
+    SCRUBBABLE_CALENDAR_VCARD_EXT_REGEX.test(lowerName)
+  ) {
+    return "calendar_or_vcard";
+  }
+  return null;
+}
+
+function unfoldCalendarOrVcard(raw: string): string {
+  return raw.replace(/\r?\n[ \t]/g, "");
+}
+
+interface ParsedEmlNode {
+  depth: number;
+  rawFallbackText?: string;
+  parsed?: Email;
+  attachments: OutboundAttachment[];
+  nested: Map<
+    number,
+    | { kind: "calendar_or_vcard"; unfoldedText: string }
+    | { kind: "eml"; node: ParsedEmlNode }
+  >;
+}
+
+async function parseEmlTree(
+  bytes: Uint8Array,
+  depth: number,
+): Promise<ParsedEmlNode> {
+  const rawFallbackText = textDecoder.decode(bytes);
+  if (depth >= MAX_EML_DEPTH) {
+    return {
+      depth,
+      rawFallbackText,
+      attachments: [],
+      nested: new Map(),
+    };
+  }
+
+  try {
+    const parsed = await PostalMime.parse(bytes);
+    const hasStructuredContent =
+      Boolean(parsed.from?.address || parsed.subject || parsed.date) ||
+      Boolean(parsed.to?.length || parsed.cc?.length || parsed.replyTo?.length) ||
+      parsed.text !== undefined ||
+      parsed.html !== undefined ||
+      parsed.attachments.length > 0;
+
+    if (!hasStructuredContent) {
+      return {
+        depth,
+        rawFallbackText,
+        attachments: [],
+        nested: new Map(),
+      };
+    }
+
+    const { attachments } = mapAttachments(parsed.attachments);
+    const nested: ParsedEmlNode["nested"] = new Map();
+
+    for (let i = 0; i < attachments.length; i++) {
+      const att = attachments[i];
+      const kind = classifyScrubbableAttachment(att);
+      if (!kind) {
+        continue;
+      }
+      const childBytes = toUint8Array(att.content as ArrayBuffer | Uint8Array | string);
+      if (kind === "calendar_or_vcard") {
+        nested.set(i, {
+          kind,
+          unfoldedText: unfoldCalendarOrVcard(textDecoder.decode(childBytes)),
+        });
+      } else {
+        nested.set(i, {
+          kind: "eml",
+          node: await parseEmlTree(childBytes, depth + 1),
+        });
+      }
+    }
+
+    return {
+      depth,
+      parsed,
+      attachments,
+      nested,
+    };
+  } catch {
+    return {
+      depth,
+      rawFallbackText,
+      attachments: [],
+      nested: new Map(),
+    };
+  }
+}
+
+function collectEmlNodeBodies(
+  node: ParsedEmlNode,
+  out: Array<string | undefined>,
+): void {
+  if (node.rawFallbackText !== undefined) {
+    out.push(node.rawFallbackText);
+    return;
+  }
+  const parsed = node.parsed;
+  if (!parsed) {
+    return;
+  }
+  out.push(parsed.subject, parsed.text, parsed.html);
+  for (const mailbox of [
+    ...flattenAddresses(parsed.from),
+    ...flattenAddresses(parsed.to),
+    ...flattenAddresses(parsed.cc),
+    ...flattenAddresses(parsed.replyTo),
+  ]) {
+    out.push(mailbox.name, mailbox.address);
+  }
+  for (const att of node.attachments) {
+    out.push(att.filename);
+  }
+  for (const child of node.nested.values()) {
+    if (child.kind === "calendar_or_vcard") {
+      out.push(child.unfoldedText);
+    } else {
+      collectEmlNodeBodies(child.node, out);
+    }
+  }
+}
+
+function formatScrubbedMailbox(
+  mailbox: Mailbox,
+  ctx: OutboundScrubContext,
+): string | null {
+  const addr = scrubCommonOutboundContent(mailbox.address || "", ctx, false).trim();
+  if (!addr) {
+    return null;
+  }
+  const rawName = mailbox.name
+    ? sanitizeHeaderDisplayName(scrubCommonOutboundContent(mailbox.name, ctx, false))
+    : "";
+  return rawName ? `${rawName} <${addr}>` : addr;
+}
+
+function formatScrubbedAddressList(
+  input: Address | Address[] | undefined,
+  ctx: OutboundScrubContext,
+): string | null {
+  const mailboxes = flattenAddresses(input);
+  const formatted = mailboxes
+    .map((m) => formatScrubbedMailbox(m, ctx))
+    .filter((entry): entry is string => Boolean(entry));
+  return formatted.length > 0 ? formatted.join(", ") : null;
+}
+
+function buildMimeBoundary(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  let hex = "";
+  for (const b of bytes) {
+    hex += b.toString(16).padStart(2, "0");
+  }
+  return `freelay-eml-${hex}`;
+}
+
+function encodeBase64Lines(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  const encoded = btoa(binary);
+  const lines: string[] = [];
+  for (let i = 0; i < encoded.length; i += 76) {
+    lines.push(encoded.slice(i, i + 76));
+  }
+  return lines.join("\r\n");
+}
+
+function stripSensitiveRawEmlHeaders(rawText: string): string {
+  return rawText.replace(
+    /^(?:List-Unsubscribe(?:-Post)?|Received|Delivered-To|Return-Path|Authentication-Results|DKIM-Signature|ARC-[A-Za-z-]+|X-Google-[A-Za-z-]+|X-Relay-[A-Za-z-]+):.*(?:\r?\n[ \t]+.*)*(?:\r?\n)?/gim,
+    "",
+  );
+}
+
+function renderScrubbedEml(
+  node: ParsedEmlNode,
+  ctx: OutboundScrubContext,
+  ownerDomain: string | null,
+): Uint8Array {
+  if (node.rawFallbackText !== undefined || !node.parsed) {
+    const cleaned = scrubOutboundTextBody(
+      stripSensitiveRawEmlHeaders(node.rawFallbackText ?? ""),
+      ctx,
+    );
+    return textEncoder.encode(cleaned);
+  }
+
+  const parsed = node.parsed;
+  const headerLines: string[] = [];
+
+  const fromLine = formatScrubbedAddressList(parsed.from, ctx);
+  if (fromLine) {
+    headerLines.push(`From: ${fromLine}`);
+  }
+  const toLine = formatScrubbedAddressList(parsed.to, ctx);
+  if (toLine) {
+    headerLines.push(`To: ${toLine}`);
+  }
+  const ccLine = formatScrubbedAddressList(parsed.cc, ctx);
+  if (ccLine) {
+    headerLines.push(`Cc: ${ccLine}`);
+  }
+  const replyToLine = formatScrubbedAddressList(parsed.replyTo, ctx);
+  if (replyToLine) {
+    headerLines.push(`Reply-To: ${replyToLine}`);
+  }
+  if (parsed.date) {
+    const cleanDate = parsed.date.replace(/[\r\n\0]+/g, " ").trim();
+    if (cleanDate) {
+      headerLines.push(`Date: ${cleanDate}`);
+    }
+  }
+  headerLines.push(
+    `Subject: ${sanitizeSubject(scrubCommonOutboundContent(parsed.subject || "", ctx, false))}`,
+  );
+
+  const threadHeaders = scrubOutboundHeaders({
+    inReplyTo: parsed.inReplyTo,
+    references: parsed.references,
+    aliasDomain: ctx.config.aliasDomain,
+    ownerDomain,
+  });
+  if (threadHeaders["In-Reply-To"]) {
+    headerLines.push(`In-Reply-To: ${threadHeaders["In-Reply-To"]}`);
+  }
+  if (threadHeaders["References"]) {
+    headerLines.push(`References: ${threadHeaders["References"]}`);
+  }
+  headerLines.push("MIME-Version: 1.0");
+
+  const cleanText =
+    parsed.text !== undefined ? scrubOutboundTextBody(parsed.text, ctx) : undefined;
+  const cleanHtml =
+    parsed.html !== undefined ? scrubOutboundHtmlBody(parsed.html, ctx) : undefined;
+
+  const preparedAttachments = node.attachments.map((att, idx) => {
+    const cleanName = scrubAttachmentFilename(att.filename, ctx).replace(/"/g, "'");
+    const child = node.nested.get(idx);
+    let bytes: Uint8Array;
+    if (child?.kind === "calendar_or_vcard") {
+      bytes = textEncoder.encode(scrubOutboundTextBody(child.unfoldedText, ctx));
+    } else if (child?.kind === "eml") {
+      bytes = renderScrubbedEml(child.node, ctx, ownerDomain);
+    } else {
+      bytes = toUint8Array(att.content as ArrayBuffer | Uint8Array | string);
+    }
+    return {
+      ...att,
+      filename: cleanName,
+      bytes,
+    };
+  });
+
+  const renderBodyPart = (): string => {
+    if (cleanText !== undefined && cleanHtml !== undefined) {
+      const altBoundary = buildMimeBoundary();
+      return [
+        `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+        "",
+        `--${altBoundary}`,
+        "Content-Type: text/plain; charset=UTF-8",
+        "Content-Transfer-Encoding: 8bit",
+        "",
+        cleanText,
+        `--${altBoundary}`,
+        "Content-Type: text/html; charset=UTF-8",
+        "Content-Transfer-Encoding: 8bit",
+        "",
+        cleanHtml,
+        `--${altBoundary}--`,
+      ].join("\r\n");
+    }
+
+    if (cleanHtml !== undefined) {
+      return [
+        "Content-Type: text/html; charset=UTF-8",
+        "Content-Transfer-Encoding: 8bit",
+        "",
+        cleanHtml,
+      ].join("\r\n");
+    }
+
+    return [
+      "Content-Type: text/plain; charset=UTF-8",
+      "Content-Transfer-Encoding: 8bit",
+      "",
+      cleanText ?? "",
+    ].join("\r\n");
+  };
+
+  if (preparedAttachments.length === 0) {
+    return textEncoder.encode(`${headerLines.join("\r\n")}\r\n${renderBodyPart()}\r\n`);
+  }
+
+  const mixedBoundary = buildMimeBoundary();
+  headerLines.push(`Content-Type: multipart/mixed; boundary="${mixedBoundary}"`);
+  const parts: string[] = [
+    `--${mixedBoundary}`,
+    renderBodyPart(),
+  ];
+
+  for (const att of preparedAttachments) {
+    const partHeaders = [
+      `Content-Type: ${att.type}; name="${att.filename}"`,
+      `Content-Disposition: ${att.disposition}; filename="${att.filename}"`,
+      ...(att.contentId ? [`Content-ID: <${att.contentId}>`] : []),
+      "Content-Transfer-Encoding: base64",
+    ];
+    parts.push(
+      `--${mixedBoundary}`,
+      ...partHeaders,
+      "",
+      encodeBase64Lines(att.bytes),
+    );
+  }
+  parts.push(`--${mixedBoundary}--`, "");
+
+  return textEncoder.encode(`${headerLines.join("\r\n")}\r\n\r\n${parts.join("\r\n")}`);
 }
 
 function toUint8Array(content: ArrayBuffer | ArrayBufferView | string): Uint8Array {
@@ -1169,6 +1715,11 @@ function scrubOutboundTextBody(input: string, ctx: OutboundScrubContext): string
     text = next;
   }
 
+  // Fallback for quoted HTML-to-plaintext conversions where a mail client dropped [/freelay-notice].
+  const orphanQuotedNoticeRegex =
+    /^[ \t]*(?:>[ \t]*)*\[freelay-notice\][ \t]*(?:\r?\n(?:[ \t]*(?:>[ \t]*)*(?:Warning: Sender failed SPF\/DKIM\/DMARC verification\.|Reply-To differs from From: [^\r\n]+|CC reverse-aliases: [^\r\n]+|Note: \d+ [^\r\n]*attachment\(s\)[^\r\n]*))[ \t]*)+(?:\r?\n)?/gim;
+  text = text.replace(orphanQuotedNoticeRegex, "");
+
   text = scrubCommonOutboundContent(text, ctx, false);
   return text;
 }
@@ -1188,7 +1739,7 @@ function scrubOutboundHtmlBody(input: string, ctx: OutboundScrubContext): string
  */
 function stripFreelayHtmlBanners(input: string): string {
   const openBannerRegex =
-    /<div\b[^>]*?(?:(?<=\s)data-freelay-banner\s*=\s*(?:"1"|'1'|1)(?=[\s/>])[^>]*>|(?<=\s)id\s*=\s*(?:"(?:m_[^"]*)?freelay-banner"|'(?:m_[^']*)?freelay-banner'|(?:m_[^\s/>]*)?freelay-banner)(?=[\s/>])[^>]*>|(?=>\s*<strong>(?:\[freelay-notice\]|freelay notice:)<\/strong>)[^>]*>)/gi;
+    /<div\b[^>]*?(?:(?<=\s)data-freelay-banner\s*=\s*(?:"1"|'1'|1)(?=[\s/>])[^>]*>|(?<=\s)id\s*=\s*(?:"(?:m_[^"]*)?freelay-banner"|'(?:m_[^']*)?freelay-banner'|(?:m_[^\s/>]*)?freelay-banner)(?=[\s/>])[^>]*>|(?=>\s*<(?:strong|b)\b[^>]*>(?:\[freelay-notice\]|freelay notice:)<\/(?:strong|b)>)[^>]*>)/gi;
   const divTokenRegex = /<(?:(div)(?:\b[^>]*)?|\/(div)\s*)>/gi;
 
   let result = "";
@@ -1253,7 +1804,10 @@ function scrubCommonOutboundContent(
   // 1. Replace OWNER_EMAIL variants (literal and percent-encoded, including Gmail dots/+tags/googlemail.com).
   out = out.replace(
     buildOwnerEmailRegex(ctx.config.ownerEmail),
-    (_full, atToken: string) => formatEmailWithMatchedAt(ctx.alias.email, atToken),
+    (_full, atToken: string) => {
+      const replacement = formatEmailWithMatchedAt(ctx.alias.email, atToken);
+      return isHtml ? escapeHtml(replacement) : replacement;
+    },
   );
 
   // 2. Scrub `ra_<token>@<ALIAS_DOMAIN>` and `%40`-encoded forms (active -> recipient, secondary -> recipient, unknown -> alias).
@@ -1264,13 +1818,19 @@ function scrubCommonOutboundContent(
   const activeLower = ctx.activeToken.toLowerCase();
   out = out.replace(raRegex, (_full, rawToken: string, atToken: string) => {
     const tokLower = rawToken.toLowerCase();
-    if (tokLower === activeLower) {
-      return formatEmailWithMatchedAt(ctx.activeRecipient, atToken);
-    }
-    const mapped = ctx.tokenMap.get(tokLower);
-    const targetEmail = mapped ? mapped.recipient_email : ctx.alias.email;
-    return formatEmailWithMatchedAt(targetEmail, atToken);
+    const targetEmail =
+      tokLower === activeLower
+        ? ctx.activeRecipient
+        : (ctx.tokenMap.get(tokLower)?.recipient_email ?? ctx.alias.email);
+    const replacement = formatEmailWithMatchedAt(targetEmail, atToken);
+    return isHtml ? escapeHtml(replacement) : replacement;
   });
+
+  // 2b. Redact any leaked RFC 8058 unsubscribe endpoints so live mute tokens never exit outbound.
+  out = out.replace(
+    /https?:\/\/[^\s<>"')]+\/api\/unsubscribe\/[a-z0-9._-]+|https?(?::|%3a)%2f%2f[^\s<>"')]+%2fapi%2funsubscribe%2f[a-z0-9._%-]+|\/api\/unsubscribe\/[a-z0-9._-]+\.\d+\.[0-9a-f]{64}/gi,
+    "[redacted-unsubscribe-link]",
+  );
 
   // 3. Scrub OWNER_REDACT_NAMES (sorted longest-first in `parseConfig`), skipping email
   //    addresses so names matching alias/recipient local-parts (e.g. `alex.shop@...`) stay intact.
@@ -1328,7 +1888,7 @@ function replaceOutsideEmails(
   transform: (segment: string) => string,
 ): string {
   const emailTokenRegex =
-    /(?:mailto:)?(?:[a-z0-9._+-]|%2b)+(@|%40)[a-z0-9-]+(?:\.[a-z0-9-]+)*/gi;
+    /(?:mailto:)?(?:[a-z0-9._+'!-]|%2b|&amp;|&(?!lt;|gt;|quot;|apos;|nbsp;|#))+(@|%40)[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi;
   let result = "";
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -1348,6 +1908,47 @@ function replaceOutsideEmails(
   return result;
 }
 
+function scrubAttachmentFilename(
+  rawFilename: string,
+  ctx: OutboundScrubContext,
+): string {
+  const sanitized = sanitizeAttachmentFilename(rawFilename);
+  // Split trailing file extension (e.g. `.eml`, `.ics`, `.pdf`) so `owner@gmail.com.eml`
+  // is not blocked by domain-boundary lookaheads, and treat `-`/`_` separators as boundaries.
+  const extMatch = /^(.*@[^.]+(?:\.[^.]+)+)(\.[a-z0-9]{1,10})$/i.exec(sanitized);
+  const stem = extMatch ? extMatch[1] : sanitized;
+  const ext = extMatch ? extMatch[2] : "";
+
+  const ownerCore = buildOwnerEmailCorePattern(ctx.config.ownerEmail);
+  const boundarySafeStem = stem.replace(
+    new RegExp(`(^|[-_ ])${ownerCore}(?=$|[-_ .])`, "gi"),
+    (_full, prefix: string, atToken: string) =>
+      `${prefix}${formatEmailWithMatchedAt(ctx.alias.email, atToken)}`,
+  );
+
+  const scrubbedStem = scrubCommonOutboundContent(boundarySafeStem, ctx, false);
+  return sanitizeAttachmentFilename(`${scrubbedStem}${ext}`);
+}
+
+function buildOwnerEmailCorePattern(ownerEmail: string): string {
+  const normalized = normalizeEmailAddress(ownerEmail);
+  const atIdx = normalized.indexOf("@");
+  const local = normalized.slice(0, atIdx);
+  const domain = normalized.slice(atIdx + 1);
+
+  if (domain === "gmail.com" || domain === "googlemail.com") {
+    const canonical = canonicalizeGmailAddress(normalized);
+    const baseLocal = canonical.slice(0, canonical.indexOf("@"));
+    const dottedLocal = baseLocal
+      .split("")
+      .map((ch) => escapeRegExp(ch))
+      .join("\\.*");
+    return `${dottedLocal}(?:(?:\\+|%2b)(?:(?!%40)[^@\\s<>"'&])*)?(@|%40)(?:gmail|googlemail)\\.com`;
+  }
+
+  return `${escapeRegExp(local)}(?:(?:\\+|%2b)(?:(?!%40)[^@\\s<>"'&])*)?(@|%40)${escapeRegExp(domain)}`;
+}
+
 function buildRedactNamePattern(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
   if (words.length === 0) {
@@ -1359,7 +1960,7 @@ function buildRedactNamePattern(name: string): string {
       .map((part) => escapeRegExp(part))
       .join("(?:'|\\u2019|&#39;|&#x27;|&apos;)"),
   );
-  return encodedWords.join("(?:[ \\t\\r\\n>]|&nbsp;|&#160;)+");
+  return encodedWords.join("(?:[\\s>]|&nbsp;|&#160;|&#xa0;)+");
 }
 
 function formatEmailWithMatchedAt(email: string, matchedAt: string): string {

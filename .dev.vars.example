@@ -1,7 +1,7 @@
 OWNER_EMAIL=owner@gmail.com
 OWNER_DISPLAY_NAME=
 OWNER_REDACT_NAMES=
-ADMIN_API_KEY=replace-with-random-64-hex-admin-secret
-BITWARDEN_API_KEY=replace-with-random-64-hex-bitwarden-create-only-secret
+ADMIN_API_KEY=<generate-with-openssl-rand-hex-32>
+BITWARDEN_API_KEY=<generate-with-openssl-rand-hex-32>
 # Optional dedicated HKDF-SHA256 signing secret (defaults to ADMIN_API_KEY if omitted; must be >= 32 characters if set)
-# HMAC_SECRET=replace-with-optional-64-hex-hkdf-signing-secret
+# HMAC_SECRET=<generate-with-openssl-rand-hex-32>

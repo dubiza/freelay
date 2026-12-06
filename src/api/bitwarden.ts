@@ -146,8 +146,8 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
         ? check.normalized
         : generateRandomLocalPart(8);
 
-      // Least-privilege Bitwarden keys must never resurrect or clear deleted-alias tombstones.
-      if (!isAdmin && (await repo.isLocalPartBlocked(localPart))) {
+      // Random alias generation never clears deleted-alias tombstones automatically.
+      if (await repo.isLocalPartBlocked(localPart)) {
         continue;
       }
 
@@ -158,7 +158,7 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
           note,
           sourceHostname: brand ?? "bitwarden",
           enabled: true,
-          clearTombstone: isAdmin,
+          clearTombstone: false,
         });
         break;
       } catch (err) {
@@ -294,7 +294,7 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
             check.normalized,
             config.aliasDomain,
           );
-          if (!isAdmin && (await repo.isLocalPartBlocked(suffixed))) {
+          if (await repo.isLocalPartBlocked(suffixed)) {
             continue;
           }
           try {
@@ -304,7 +304,7 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
               note: description,
               sourceHostname: "bitwarden",
               enabled: true,
-              clearTombstone: isAdmin,
+              clearTombstone: false,
             });
             break;
           } catch (retryErr) {
@@ -328,7 +328,7 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
           ? check.normalized
           : generateRandomLocalPart(8);
 
-        if (!isAdmin && (await repo.isLocalPartBlocked(localPart))) {
+        if (await repo.isLocalPartBlocked(localPart)) {
           continue;
         }
 
@@ -339,7 +339,7 @@ export function registerBitwardenRoutes(app: Hono<{ Bindings: Env }>): void {
             note: description,
             sourceHostname: brand ?? "bitwarden",
             enabled: true,
-            clearTombstone: isAdmin,
+            clearTombstone: false,
           });
           break;
         } catch (err) {

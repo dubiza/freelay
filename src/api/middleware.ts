@@ -245,6 +245,42 @@ export function verifyCsrf(request: Request): boolean {
 }
 
 /**
+ * Detects cross-origin browser requests (`Origin` mismatch or non-same-origin `Sec-Fetch-Site`)
+ * so unauthenticated endpoints like `POST /login` can reject cross-site attacks before consuming
+ * the victim IP's `AUTH_LIMITER` quota.
+ *
+ * Non-browser API/CLI clients that omit both `Origin` and `Sec-Fetch-Site` are allowed through.
+ */
+export function isCrossOriginBrowserRequest(request: Request): boolean {
+  let reqUrl: URL;
+  try {
+    reqUrl = new URL(request.url);
+  } catch {
+    return true;
+  }
+
+  const originHeader = request.headers.get("Origin");
+  if (originHeader !== null) {
+    try {
+      const originUrl = new URL(originHeader);
+      return (
+        originUrl.host !== reqUrl.host || originUrl.protocol !== reqUrl.protocol
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  const secFetchSite = request.headers.get("Sec-Fetch-Site");
+  if (secFetchSite !== null) {
+    const normalizedSite = secFetchSite.trim().toLowerCase();
+    return normalizedSite !== "same-origin" && normalizedSite !== "none";
+  }
+
+  return false;
+}
+
+/**
  * Parses an IPv6 address (with optional embedded trailing IPv4) into 8 16-bit hextets.
  */
 function parseIpv6Hextets(address: string): number[] | null {
@@ -356,11 +392,50 @@ export function normalizeRateLimitKey(rawIp: string | null | undefined): string 
     return trimmed.toLowerCase();
   }
 
+  // Extract the embedded IPv4 address for IPv4-mapped IPv6 (`::ffff:0:0/96`) so distinct
+  // IPv4 clients are never collapsed into a single global `0000:0000:0000:0000::/64` bucket.
+  if (
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0xffff
+  ) {
+    return formatEmbeddedIpv4(hextets[6], hextets[7]);
+  }
+
+  // Separate RFC 6052 NAT64 (`64:ff9b::/96`) clients by their embedded IPv4 address.
+  if (
+    hextets[0] === 0x0064 &&
+    hextets[1] === 0xff9b &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0
+  ) {
+    return `nat64:${formatEmbeddedIpv4(hextets[6], hextets[7])}`;
+  }
+
+  // Keep IPv6 loopback distinct from general ::/64 traffic.
+  if (hextets.slice(0, 7).every((h) => h === 0) && hextets[7] === 1) {
+    return "::1";
+  }
+
   const prefix = hextets
     .slice(0, 4)
     .map((h) => h.toString(16).padStart(4, "0"))
     .join(":");
   return `${prefix}::/64`;
+}
+
+function formatEmbeddedIpv4(highHextet: number, lowHextet: number): string {
+  return [
+    (highHextet >> 8) & 0xff,
+    highHextet & 0xff,
+    (lowHextet >> 8) & 0xff,
+    lowHextet & 0xff,
+  ].join(".");
 }
 
 /**

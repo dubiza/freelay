@@ -5,11 +5,41 @@ const DEFAULT_MAX_PARSE_BYTES = 15_728_640;
 /** Minimum character length enforced on authentication and HMAC signing secrets. */
 export const MIN_SECRET_LENGTH = 32;
 
+const PLACEHOLDER_SECRET_PREFIXES = [
+  "replace-with-",
+  "<generate-",
+  "your-",
+  "changeme",
+  "placeholder",
+] as const;
+
+const DOT_ATOM_LOCAL_PART_REGEX = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
+
 /**
- * Validates deployment secret invariants (minimum length and admin/Bitwarden key separation).
+ * Checks whether a secret matches a known documentation template placeholder or lacks
+ * minimal character diversity (fewer than 4 distinct characters).
+ *
+ * Rejecting known placeholder strings prevents deployments from going live with publicly
+ * committed template values that happen to satisfy the 32-character length floor.
+ */
+export function isWeakOrPlaceholderSecret(secret: string): boolean {
+  const normalized = secret.trim().toLowerCase();
+  if (!normalized) {
+    return true;
+  }
+  if (
+    PLACEHOLDER_SECRET_PREFIXES.some((prefix) => normalized.startsWith(prefix))
+  ) {
+    return true;
+  }
+  return new Set(normalized).size < 4;
+}
+
+/**
+ * Validates deployment secret invariants (minimum length, non-placeholder entropy, and admin/Bitwarden key separation).
  *
  * Enforces >=32-character entropy floors and distinct scopes so compromised least-privilege
- * Bitwarden tokens cannot mint admin sessions and weak secrets are rejected before comparison.
+ * Bitwarden tokens cannot mint admin sessions and weak/template secrets are rejected before comparison.
  */
 export function validateSecretConfiguration(
   env: Pick<Env, "ADMIN_API_KEY" | "BITWARDEN_API_KEY" | "HMAC_SECRET">,
@@ -20,13 +50,24 @@ export function validateSecretConfiguration(
   const bitwardenKey = (env.BITWARDEN_API_KEY || "").trim();
   const rawHmacSecret = (env.HMAC_SECRET || "").trim();
 
-  if (!adminKey || adminKey.length < MIN_SECRET_LENGTH) {
-    return { valid: false, reason: "ADMIN_API_KEY must be at least 32 characters" };
-  }
-  if (bitwardenKey && bitwardenKey.length < MIN_SECRET_LENGTH) {
+  if (
+    !adminKey ||
+    adminKey.length < MIN_SECRET_LENGTH ||
+    isWeakOrPlaceholderSecret(adminKey)
+  ) {
     return {
       valid: false,
-      reason: "BITWARDEN_API_KEY must be at least 32 characters",
+      reason: "ADMIN_API_KEY must be at least 32 non-placeholder characters",
+    };
+  }
+  if (
+    bitwardenKey &&
+    (bitwardenKey.length < MIN_SECRET_LENGTH ||
+      isWeakOrPlaceholderSecret(bitwardenKey))
+  ) {
+    return {
+      valid: false,
+      reason: "BITWARDEN_API_KEY must be at least 32 non-placeholder characters",
     };
   }
   if (bitwardenKey && adminKey === bitwardenKey) {
@@ -35,8 +76,15 @@ export function validateSecretConfiguration(
       reason: "ADMIN_API_KEY and BITWARDEN_API_KEY must be distinct secrets",
     };
   }
-  if (rawHmacSecret && rawHmacSecret.length < MIN_SECRET_LENGTH) {
-    return { valid: false, reason: "HMAC_SECRET must be at least 32 characters" };
+  if (
+    rawHmacSecret &&
+    (rawHmacSecret.length < MIN_SECRET_LENGTH ||
+      isWeakOrPlaceholderSecret(rawHmacSecret))
+  ) {
+    return {
+      valid: false,
+      reason: "HMAC_SECRET must be at least 32 non-placeholder characters",
+    };
   }
 
   return {
@@ -92,25 +140,15 @@ export function parseConfig(env: Env): AppConfig {
     .filter((entry) => entry.length > 0)
     .sort((a, b) => b.length - a.length);
 
-  const adminApiKey = (env.ADMIN_API_KEY || "").trim();
-  const bitwardenApiKey = (env.BITWARDEN_API_KEY || "").trim();
-  const rawHmacSecret = (env.HMAC_SECRET || "").trim();
-
-  if (adminApiKey && adminApiKey.length < MIN_SECRET_LENGTH) {
-    throw new Error("ADMIN_API_KEY must be at least 32 characters");
-  }
-  if (bitwardenApiKey && bitwardenApiKey.length < MIN_SECRET_LENGTH) {
-    throw new Error("BITWARDEN_API_KEY must be at least 32 characters");
-  }
-  if (adminApiKey && bitwardenApiKey && adminApiKey === bitwardenApiKey) {
-    throw new Error("ADMIN_API_KEY and BITWARDEN_API_KEY must be distinct secrets");
-  }
-  if (rawHmacSecret && rawHmacSecret.length < MIN_SECRET_LENGTH) {
-    throw new Error("HMAC_SECRET must be at least 32 characters");
+  const secretCheck = validateSecretConfiguration(env);
+  if (!secretCheck.valid) {
+    throw new Error(secretCheck.reason);
   }
 
-  const rawFallback = (env.ALLOW_RAW_FORWARD_FALLBACK ?? "true").trim().toLowerCase();
-  const allowRawForwardFallback = rawFallback !== "false" && rawFallback !== "0";
+  const rawFallback = ((env.ALLOW_RAW_FORWARD_FALLBACK as string | undefined) ?? "false")
+    .trim()
+    .toLowerCase();
+  const allowRawForwardFallback = rawFallback === "true" || rawFallback === "1";
 
   return {
     aliasDomain,
@@ -121,9 +159,9 @@ export function parseConfig(env: Env): AppConfig {
     ownerEmail,
     ownerDisplayName: sanitizeHeaderDisplayName(env.OWNER_DISPLAY_NAME || ""),
     ownerRedactNames,
-    adminApiKey,
-    bitwardenApiKey,
-    hmacSecret: rawHmacSecret || adminApiKey,
+    adminApiKey: secretCheck.adminKey,
+    bitwardenApiKey: secretCheck.bitwardenKey,
+    hmacSecret: secretCheck.hmacSecret,
     allowRawForwardFallback,
   };
 }
@@ -250,6 +288,17 @@ export function isRoutableExternalAddress(
     atIdx <= 0 ||
     atIdx === normalized.length - 1 ||
     atIdx !== normalized.lastIndexOf("@")
+  ) {
+    return false;
+  }
+
+  const localPart = normalized.slice(0, atIdx);
+  if (
+    localPart.length > 64 ||
+    localPart.startsWith(".") ||
+    localPart.endsWith(".") ||
+    localPart.includes("..") ||
+    !DOT_ATOM_LOCAL_PART_REGEX.test(localPart)
   ) {
     return false;
   }

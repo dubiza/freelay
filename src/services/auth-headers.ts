@@ -148,8 +148,10 @@ export function parseTopAuthenticationResults(
 
   let spf = "none";
   let spfDomain: string | null = null;
+  let spfCount = 0;
   let dmarc = "none";
   let dmarcDomain: string | null = null;
+  let dmarcCount = 0;
   const dkim: DkimAuthResult[] = [];
 
   for (let i = 1; i < segments.length; i++) {
@@ -177,6 +179,14 @@ export function parseTopAuthenticationResults(
     }
 
     if (method === "spf") {
+      spfCount += 1;
+      if (spfCount > 1) {
+        // Fail closed if duplicate spf= clauses appear in the same header.
+        spf = "fail";
+        spfDomain = null;
+        continue;
+      }
+
       spf = result;
       let mailfromDomain: string | null = null;
       let heloDomain: string | null = null;
@@ -204,7 +214,16 @@ export function parseTopAuthenticationResults(
       // Prefer smtp.mailfrom over smtp.helo because MAIL FROM is the primary DMARC SPF alignment identity.
       spfDomain = mailfromDomain ?? heloDomain;
     } else if (method === "dmarc") {
+      dmarcCount += 1;
+      if (dmarcCount > 1) {
+        // Fail closed if duplicate dmarc= clauses appear in the same header.
+        dmarc = "fail";
+        dmarcDomain = null;
+        continue;
+      }
+
       dmarc = result;
+      dmarcDomain = null;
 
       for (let j = 1; j < tokens.length; j++) {
         const eqIdx = tokens[j].indexOf("=");

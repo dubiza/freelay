@@ -240,14 +240,15 @@ export class FreelayRepository {
 
   /**
    * Race-safely auto-creates an enabled catch-all alias or returns the existing row
-   * if a concurrent delivery created it first.
+   * if a concurrent delivery created it first, while atomically honoring deleted-alias
+   * tombstones in `blocked_local_parts`.
    */
   async getOrCreateCatchAllAlias(input: {
     localPart: string;
     domain: string;
     note: string;
     sourceHostname: string;
-  }): Promise<AliasRecord> {
+  }): Promise<AliasRecord | null> {
     const id = crypto.randomUUID();
     const localPart = input.localPart.trim().toLowerCase();
     const domain = input.domain.trim().toLowerCase();
@@ -255,19 +256,23 @@ export class FreelayRepository {
 
     const insertStmt = this.db
       .prepare(
-        "INSERT INTO aliases (id, local_part, domain, email, enabled, note, source_hostname) VALUES (?, ?, ?, ?, 1, ?, ?) ON CONFLICT(email) DO NOTHING",
+        `INSERT INTO aliases (id, local_part, domain, email, enabled, note, source_hostname)
+         SELECT ?, ?, ?, ?, 1, ?, ?
+         WHERE NOT EXISTS (SELECT 1 FROM blocked_local_parts WHERE local_part = ?)
+         ON CONFLICT(email) DO NOTHING`,
       )
-      .bind(id, localPart, domain, email, input.note, input.sourceHostname);
+      .bind(id, localPart, domain, email, input.note, input.sourceHostname, localPart);
     const selectStmt = this.db
-      .prepare("SELECT * FROM aliases WHERE email = ?")
-      .bind(email);
+      .prepare(
+        `SELECT * FROM aliases
+         WHERE email = ?
+           AND NOT EXISTS (SELECT 1 FROM blocked_local_parts WHERE local_part = ?)`,
+      )
+      .bind(email, localPart);
 
     const [, selectRes] = await this.db.batch([insertStmt, selectStmt]);
     const row = selectRes.results[0] as AliasRow | undefined;
-    if (!row) {
-      throw new Error(`Failed to resolve catch-all alias: ${email}`);
-    }
-    return mapAliasRow(row);
+    return row ? mapAliasRow(row) : null;
   }
 
   /**
@@ -313,7 +318,7 @@ export class FreelayRepository {
   }
 
   /**
-   * Atomically deletes an alias (cascading its `reverse_aliases`) and records its `local_part`
+   * Atomically deletes an alias (and its child `reverse_aliases`) and records its `local_part`
    * in `blocked_local_parts` so active catch-all modes never resurrect deleted addresses.
    */
   async deleteAliasAndBlock(
@@ -324,6 +329,9 @@ export class FreelayRepository {
       return { deleted: false, localPart: null };
     }
 
+    const deleteReverseStmt = this.db
+      .prepare("DELETE FROM reverse_aliases WHERE alias_id = ?")
+      .bind(id);
     const deleteStmt = this.db
       .prepare("DELETE FROM aliases WHERE id = ?")
       .bind(id);
@@ -331,7 +339,11 @@ export class FreelayRepository {
       .prepare("INSERT OR IGNORE INTO blocked_local_parts (local_part) VALUES (?)")
       .bind(existing.local_part);
 
-    const [deleteRes] = await this.db.batch([deleteStmt, blockStmt]);
+    const [, deleteRes] = await this.db.batch([
+      deleteReverseStmt,
+      deleteStmt,
+      blockStmt,
+    ]);
     if ((deleteRes.meta.changes ?? 0) === 0) {
       return { deleted: false, localPart: null };
     }

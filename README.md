@@ -13,17 +13,17 @@ Designed as a drop-in Apple Hide My Email replacement for a **Firefox + Android 
   - Validates a single `From` header and verifies the topmost `mx.cloudflare.net` `Authentication-Results` header (with RFC 5322 comment stripping), requiring aligned authentication (`dmarc=pass`, or aligned `dmarc=none` with passing SPF/DKIM and DKIM `header.i` alignment); unverified or unaligned mail is tagged with an `[UNVERIFIED]` warning.
   - Upserts an opaque `ra_<token>@mail.example.com` reverse-alias per external sender (and pre-creates tokens for external `Cc` recipients) and re-originates to `OWNER_EMAIL` via `env.OWNER_EMAIL_SENDER` (when configured for platform-level recipient isolation) or `env.EMAIL.send()`.
   - Injects an **HKDF-SHA256**-signed RFC 8058 `List-Unsubscribe` + `List-Unsubscribe-Post` header (versioned with per-alias `unsub_version`, stripping external `mailto:` unsubscribes) so Gmail's native **Unsubscribe** button mutes the alias in one tap without leaking `OWNER_EMAIL`.
-  - Enforces a pre-stream 15 MB size guard (`MAX_PARSE_BYTES`). When `ALLOW_RAW_FORWARD_FALLBACK` is `"true"` (default), oversized (>15 MB) or unsendable inbound messages fall back to `message.forward(OWNER_EMAIL)` and dispatch a companion `[freelay Security Warning]` email; when `"false"`, they are rejected without ever calling `message.forward()`.
+  - Enforces a pre-stream 15 MB size guard (`MAX_PARSE_BYTES`) and retries attachment send errors body-only before considering fallback. `ALLOW_RAW_FORWARD_FALLBACK` defaults to `"false"` (fail-closed privacy: oversized or unsendable inbound messages are rejected without calling `message.forward()`); opting into `"true"` falls back to `message.forward(OWNER_EMAIL)` while dispatching a threaded `[freelay Security Warning]` email on both `size-limit` and `send-error`.
 - **Outbound Flow (`OWNER_EMAIL -> ra_<token>@mail.example.com -> external`, Flow B):**
   - Performs **zero-oracle pre-auth verification** before revealing reverse-alias validity or size rejection: checks envelope sender match against `OWNER_EMAIL`, single-`From` validation, and cryptographic verification of the topmost `mx.cloudflare.net` `Authentication-Results` header (`dmarc=pass` and domain-aligned `dkim=pass` with DKIM `header.i` validation).
-  - Scrubs `OWNER_EMAIL` (including Gmail dot/`+tag`/`googlemail.com` variants and URL-encoded `%2B`/`%40` forms), `OWNER_REDACT_NAMES` (including wrapped/whitespace-folded names), `Subject` headers, `.ics`/`.eml` attachments, internal `data-freelay-banner` notices (with Gmail-resilient HTML banner stripping), internal `ra_<token>` strings, and `@mail.gmail.com` / `@ALIAS_DOMAIN` Message-IDs before sending via `env.EMAIL.send()`.
+  - Scrubs `OWNER_EMAIL` (including Gmail dot/`+tag`/`googlemail.com` variants and URL-encoded `%2B`/`%40` forms), `OWNER_REDACT_NAMES` (including wrapped/whitespace-folded and Unicode-NBSP names), `Subject` headers, attachment filenames, `/api/unsubscribe/<token>` URLs, folded `.ics`/`.vcf` attachments, recursively parsed/rebuilt `.eml` attachments (including Base64/QP inner parts), internal `data-freelay-banner` / `[freelay-notice]` blocks, internal `ra_<token>` strings, and `@mail.gmail.com` / `@ALIAS_DOMAIN` Message-IDs before sending via `env.EMAIL.send()`.
   - Rejects failed deliveries directly (`message.setReject("Outbound relay delivery failed")`) so Gmail posts an immediate bounce in-thread.
 - **Asynchronous Bounce & Complaint Alerts (`queue`, Flow C):**
   - Consumes `cf.email.sending.message.bounced` and `cf.email.sending.message.complained` events from the `email-events` queue and sends Delivery Status Notifications from `bounce-alert@mail.example.com` to `OWNER_EMAIL` (routing via `env.OWNER_EMAIL_SENDER` when bound, with strict loop guards).
 - **Hardened HTTP & Auth Plane:**
   - Disables default shadow origins (`workers_dev: false`, `preview_urls: false`), enforces strict HTTPS with HSTS (`Strict-Transport-Security`), and caps HTTP request bodies at **16 KB** (`413 Payload Too Large`).
-  - Protects endpoints with `AUTH_LIMITER` (`10` req / `60s`) and `ALIAS_LIMITER` (`30` req / `60s`), normalizing IPv6 client addresses to `/64` prefixes.
-  - Enforces `>= 32`-character secrets for `ADMIN_API_KEY`, `BITWARDEN_API_KEY`, and optional `HMAC_SECRET` (with distinct admin vs. Bitwarden keys), derives domain-separated **HKDF-SHA256** subkeys, and supports instant global logout revocation via D1 `session_epoch`.
+  - Protects endpoints with `AUTH_LIMITER` (`10` req / `60s`) and `ALIAS_LIMITER` (`30` req / `60s`), normalizing native IPv6 addresses to `/64` while isolating embedded IPv4 addresses for `::ffff:0:0/96` and NAT64 `64:ff9b::/96`.
+  - Enforces `>= 32`-character non-placeholder secrets for `ADMIN_API_KEY`, `BITWARDEN_API_KEY`, and optional `HMAC_SECRET` (with distinct admin vs. Bitwarden keys), derives domain-separated **HKDF-SHA256** subkeys, and supports instant global logout revocation via D1 `session_epoch`.
 
 ---
 
@@ -91,7 +91,7 @@ Update `"vars"` in **`wrangler.local.jsonc`** for your domain:
     "DEFAULT_CATCH_ALL_MODE": "disabled",
     "ALIAS_PREFIX_MODE": "hostname",
     "MAX_PARSE_BYTES": "15728640",
-    "ALLOW_RAW_FORWARD_FALLBACK": "true"
+    "ALLOW_RAW_FORWARD_FALLBACK": "false"
   }
 ```
 
@@ -102,11 +102,11 @@ Update `"vars"` in **`wrangler.local.jsonc`** for your domain:
 | `DEFAULT_CATCH_ALL_MODE` | Initial fallback policy before overridden in the Web UI (`"disabled"`, `"rules"`, or `"all"`). |
 | `ALIAS_PREFIX_MODE` | `"hostname"` prepends extracted site/app brand (e.g., `netflix.a8f3k2@...`); `"random"` generates 8 random characters. |
 | `MAX_PARSE_BYTES` | Maximum raw MIME bytes parsed in-memory (`"15728640"` = 15 MB). |
-| `ALLOW_RAW_FORWARD_FALLBACK` | `"true"` (default) falls back to `message.forward(OWNER_EMAIL)` for >15 MB or unsendable inbound mail and dispatches a companion `[freelay Security Warning]` email; `"false"` rejects oversized/unsendable inbound messages without ever calling `message.forward()`. |
+| `ALLOW_RAW_FORWARD_FALLBACK` | `"false"` (default, recommended) rejects oversized (>15 MB) or unsendable inbound messages without ever calling `message.forward()`; `"true"` falls back to `message.forward(OWNER_EMAIL)` and dispatches a threaded `[freelay Security Warning]` email on both `size-limit` and `send-error`. |
 
 #### Shadow-Origin Lockdown & Rate Limiters
 
-`wrangler.jsonc` sets `"workers_dev": false` and `"preview_urls": false` so the Worker is never exposed on default `*.workers.dev` or preview subdomains—keep these disabled in `wrangler.local.jsonc`. Both `AUTH_LIMITER` (`10` req / `60s`) and `ALIAS_LIMITER` (`30` req / `60s`) are bound under `"ratelimits"` and apply IPv6 `/64` prefix normalization.
+`wrangler.jsonc` sets `"workers_dev": false` and `"preview_urls": false` so the Worker is never exposed on default `*.workers.dev` or preview subdomains—keep these disabled in `wrangler.local.jsonc`. Both `AUTH_LIMITER` (`10` req / `60s`) and `ALIAS_LIMITER` (`30` req / `60s`) are bound under `"ratelimits"` and apply IPv6 `/64` prefix normalization (with embedded IPv4 extraction for IPv4-mapped `::ffff:0:0/96` and NAT64 `64:ff9b::/96` addresses).
 
 #### Custom Domain Route
 
