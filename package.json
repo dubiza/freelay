@@ -1,0 +1,36 @@
+{
+  "name": "freelay",
+  "version": "1.0.0",
+  "description": "Self-hosted, single-tenant, zero-trust serverless email aliasing and bidirectional reverse-alias relay on Cloudflare",
+  "license": "MIT",
+  "homepage": "https://github.com/dubiza/freelay#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dubiza/freelay.git"
+  },
+  "bugs": {
+    "url": "https://github.com/dubiza/freelay/issues"
+  },
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:local": "wrangler dev -c wrangler.local.jsonc",
+    "deploy": "wrangler deploy",
+    "deploy:local": "wrangler deploy -c wrangler.local.jsonc",
+    "typegen": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npx wrangler types && npx tsc --noEmit && npm test"
+  },
+  "dependencies": {
+    "hono": "^4.13.23",
+    "postal-mime": "^4.2.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.10.3",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.171.0"
+  }
+}
