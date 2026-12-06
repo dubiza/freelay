@@ -210,19 +210,12 @@ npx wrangler secret put HMAC_SECRET -c wrangler.local.jsonc
 
 ### 8. Bind Catch-All Email Routing Rule to `freelay` & Subscribe Bounce Events
 
-Point your zone apex Catch-All rule to the deployed `freelay` Worker via CLI:
-
-```bash
-npx wrangler email routing rules update example.com catch-all \
-  --action-type worker \
-  --action-value freelay \
-  --enabled
-```
-
-Or in the Cloudflare Dashboard (**Email** → **Email Routing** → **Routing rules** → **Catch-all address**):
+Point your zone apex Catch-All rule to the deployed `freelay` Worker in the Cloudflare Dashboard (**Email** → **Email Routing** → **Routing rules** → **Catch-all address** → **Edit**):
 - Set **Action** to **Send to a Worker**
 - Select **`freelay`**
 - Set status to **Active**
+
+*(Note: `wrangler email routing rules update` in `wrangler 4.x` currently restricts `catch-all` to `forward`/`drop`; advanced users automating via API can alternatively use `cf email-routing rules catch-all update` or Cloudflare's Email Routing Catch-All API.)*
 
 > **Why Send to Worker for Catch-All?**
 > Forwarding every address on `example.com` directly to the `freelay` Worker lets `freelay` enforce your active policy (`Off`, `Wildcard Rules`, or `Open Catch-All`), check `blocked_local_parts` tombstones, and route `ra_<token>` outbound replies dynamically from the Web UI in real time—without ever editing Cloudflare DNS or routing rules again. (Cloudflare Email Routing supports Catch-All rules on **zone apex domains** only, not subdomains.)
@@ -233,9 +226,9 @@ Finally, subscribe `email-events` to Cloudflare Email Sending delivery lifecycle
 
 ## Required DNS & DMARC Records
 
-When you run `wrangler email routing enable` and `wrangler email sending enable`, Cloudflare configures the required **MX**, **SPF (`TXT`)**, and **DKIM (`CNAME` / `TXT`)** records for `example.com` (check **DNS** → **Records** in the Cloudflare Dashboard to confirm all Email Routing and Email Sending records show **Verified**).
+When you run `wrangler email routing enable` and `wrangler email sending enable`, Cloudflare automatically configures the required **MX**, **SPF (`TXT`)**, **DKIM (`TXT`)** (`cf2024-1._domainkey` and `cf-bounce._domainkey`), and a default **`_dmarc` (`TXT`)** record (`v=DMARC1; p=reject;`) for `example.com` (check **DNS** → **Records** in the Cloudflare Dashboard to confirm all Email Routing and Email Sending records show **Verified**).
 
-Add a strict **DMARC** `TXT` record at `_dmarc` on your apex domain (e.g., `_dmarc.example.com`; use `_dmarc.<subdomain>` only if configuring a separate subdomain zone):
+If you want to enforce strict DKIM alignment alongside relaxed SPF alignment, **edit the existing `_dmarc` TXT record in place** (do **not** create a second `_dmarc` TXT record, as multiple DMARC records cause a `permerror`):
 
 | Type | Name | Content |
 | :--- | :--- | :--- |
