@@ -301,9 +301,11 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
 
     expect(payload.html).toContain('id="freelay-banner"');
     expect(payload.html).toContain('data-freelay-banner="1"');
-    expect(payload.html).toContain("[freelay-notice]");
+    expect(payload.html).toContain("Freelay Notice");
     expect(payload.html).toContain("Warning: Sender failed SPF/DKIM/DMARC verification.");
     expect(payload.html).toContain("Reply-To differs from From: attacker@evil-reply.example");
+    expect(payload.html).toContain("This notice is automatically removed when you reply.");
+    expect(payload.html).not.toContain("[/freelay-notice]");
 
     // Reverse alias must map to the Reply-To target so replies follow disclosure
     const raRow = await env.DB.prepare("SELECT recipient_email FROM reverse_aliases WHERE recipient_email = ?")

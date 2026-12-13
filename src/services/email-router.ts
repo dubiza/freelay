@@ -575,10 +575,7 @@ async function handleInboundFlow(
     textBody = textBody && textBody.length > 0 ? `${textBanner}\n\n${textBody}` : textBanner;
 
     if (htmlBody && htmlBody.length > 0) {
-      // Render [/freelay-notice] visibly in muted styling so Gmail's DOM-to-plaintext conversion
-      // preserves both delimiters alongside dual id/data-freelay-banner attributes.
-      const htmlItems = bannerNotes.map((line) => escapeHtml(line)).join("<br>");
-      const htmlBanner = `<div id="freelay-banner" data-freelay-banner="1" style="padding:10px 12px;margin:0 0 12px 0;border:1px solid #d97706;background:#fef3c7;color:#1f2937;font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.4"><strong>[freelay-notice]</strong><br>${htmlItems}<br><span style="font-size:11px;color:#92400e">[/freelay-notice]</span></div>`;
+      const htmlBanner = buildHtmlNoticeBanner(bannerNotes);
       htmlBody = `${htmlBanner}\n${htmlBody}`;
     }
   }
@@ -1174,9 +1171,23 @@ function prependPlainNoticeBlock(
     : block;
 }
 
+const HTML_BANNER_HEADER = "Freelay Notice";
+const HTML_BANNER_FOOTER = "This notice is automatically removed when you reply.";
+
+/**
+ * Builds the styled HTML notice banner prepended to inbound emails.
+ *
+ * Uses visible, human-readable start and end markers (rather than `display:none`) so
+ * mail clients' HTML-to-plaintext quote serializers preserve both delimiters for
+ * deterministic outbound scrubbing without rendering raw bracket tags.
+ */
+function buildHtmlNoticeBanner(lines: string[]): string {
+  const htmlItems = lines.map((line) => escapeHtml(line)).join("<br>");
+  return `<div id="freelay-banner" data-freelay-banner="1" style="padding:10px 14px;margin:0 0 12px 0;border:1px solid #d97706;border-left:4px solid #d97706;border-radius:4px;background:#fef3c7;color:#1f2937;font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.45"><strong style="display:block;margin-bottom:4px;color:#92400e">${HTML_BANNER_HEADER}</strong><div>${htmlItems}</div><div style="margin-top:6px;font-size:11px;color:#92400e">${HTML_BANNER_FOOTER}</div></div>`;
+}
+
 function prependHtmlNoticeBlock(existingHtml: string, line: string): string {
-  const block = `<div id="freelay-banner" data-freelay-banner="1" style="padding:10px 12px;margin:0 0 12px 0;border:1px solid #d97706;background:#fef3c7;color:#1f2937;font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.4"><strong>[freelay-notice]</strong><br>${escapeHtml(line)}<br><span style="font-size:11px;color:#92400e">[/freelay-notice]</span></div>`;
-  return `${block}\n${existingHtml}`;
+  return `${buildHtmlNoticeBanner([line])}\n${existingHtml}`;
 }
 
 function buildInboundDisplayName(opts: {
@@ -1707,17 +1718,37 @@ function scrubOutboundTextBody(input: string, ctx: OutboundScrubContext): string
   const innermostNoticeRegex =
     /(?:^[ \t]*(?:>[ \t]*)*)?\[freelay-notice\](?:(?!\[freelay-notice\])[\s\S])*?(?:^[ \t]*(?:>[ \t]*)*)?\[\/freelay-notice\][ \t]*(?:\r?\n)?/gim;
 
+  // Strip nested and `> `-quoted HTML-converted `Freelay Notice ... This notice is automatically removed when you reply.`
+  // blocks innermost-first, tolerating line wrapping inside the quoted footer.
+  const quoteWrapWs = String.raw`(?:[ \t]+|\r?\n[ \t]*(?:>[ \t]*)*)`;
+  const wrappedFooter = [
+    "This",
+    "notice",
+    "is",
+    "automatically",
+    "removed",
+    "when",
+    "you",
+    "reply\\.",
+  ].join(quoteWrapWs);
+  const innermostHtmlTextNoticeRegex = new RegExp(
+    String.raw`^[ \t]*(?:>[ \t]*)*Freelay Notice[ \t]*\r?\n(?:(?!(?:^[ \t]*(?:>[ \t]*)*Freelay Notice[ \t]*\r?\n))[\s\S])*?(?:^[ \t]*(?:>[ \t]*)*)?${wrappedFooter}[ \t]*(?:\r?\n)?`,
+    "gim",
+  );
+
   for (let pass = 0; pass < MAX_NOTICE_STRIP_PASSES; pass++) {
-    const next = text.replace(innermostNoticeRegex, "");
+    const next = text
+      .replace(innermostNoticeRegex, "")
+      .replace(innermostHtmlTextNoticeRegex, "");
     if (next === text) {
       break;
     }
     text = next;
   }
 
-  // Fallback for quoted HTML-to-plaintext conversions where a mail client dropped [/freelay-notice].
+  // Fallback for quoted HTML-to-plaintext conversions where a mail client dropped the closing delimiter.
   const orphanQuotedNoticeRegex =
-    /^[ \t]*(?:>[ \t]*)*\[freelay-notice\][ \t]*(?:\r?\n(?:[ \t]*(?:>[ \t]*)*(?:Warning: Sender failed SPF\/DKIM\/DMARC verification\.|Reply-To differs from From: [^\r\n]+|CC reverse-aliases: [^\r\n]+|Note: \d+ [^\r\n]*attachment\(s\)[^\r\n]*))[ \t]*)+(?:\r?\n)?/gim;
+    /^[ \t]*(?:>[ \t]*)*(?:\[freelay-notice\]|Freelay Notice)[ \t]*(?:\r?\n(?:[ \t]*(?:>[ \t]*)*(?:Warning: Sender failed SPF\/DKIM\/DMARC verification\.|Reply-To differs from From: [^\r\n]+|CC reverse-aliases: [^\r\n]+|Note: \d+ [^\r\n]*attachment\(s\)[^\r\n]*))[ \t]*)+(?:\r?\n)?/gim;
   text = text.replace(orphanQuotedNoticeRegex, "");
 
   text = scrubCommonOutboundContent(text, ctx, false);
@@ -1734,12 +1765,12 @@ function scrubOutboundHtmlBody(input: string, ctx: OutboundScrubContext): string
 /**
  * Removes inbound freelay HTML notice banners using balanced `<div>`/`</div>` depth tracking.
  *
- * Matches `data-freelay-banner="1"`, `id="[m_*]freelay-banner"`, or `<div><strong>[freelay-notice]|freelay notice:</strong>`
+ * Matches `data-freelay-banner="1"`, `id="[m_*]freelay-banner"`, or `<div><strong>[freelay-notice]|Freelay Notice[:]</strong>`
  * so banners are stripped cleanly even when Gmail strips `data-*` attributes or rewrites element IDs.
  */
 function stripFreelayHtmlBanners(input: string): string {
   const openBannerRegex =
-    /<div\b[^>]*?(?:(?<=\s)data-freelay-banner\s*=\s*(?:"1"|'1'|1)(?=[\s/>])[^>]*>|(?<=\s)id\s*=\s*(?:"(?:m_[^"]*)?freelay-banner"|'(?:m_[^']*)?freelay-banner'|(?:m_[^\s/>]*)?freelay-banner)(?=[\s/>])[^>]*>|(?=>\s*<(?:strong|b)\b[^>]*>(?:\[freelay-notice\]|freelay notice:)<\/(?:strong|b)>)[^>]*>)/gi;
+    /<div\b[^>]*?(?:(?<=\s)data-freelay-banner\s*=\s*(?:"1"|'1'|1)(?=[\s/>])[^>]*>|(?<=\s)id\s*=\s*(?:"(?:m_[^"]*)?freelay-banner"|'(?:m_[^']*)?freelay-banner'|(?:m_[^\s/>]*)?freelay-banner)(?=[\s/>])[^>]*>|(?=>\s*<(?:strong|b)\b[^>]*>(?:\[freelay-notice\]|freelay notice:?)<\/(?:strong|b)>)[^>]*>)/gi;
   const divTokenRegex = /<(?:(div)(?:\b[^>]*)?|\/(div)\s*)>/gi;
 
   let result = "";
@@ -1790,8 +1821,13 @@ function stripFreelayHtmlBanners(input: string): string {
     cursor = scanPos;
   }
 
-  // Strip any residual `[freelay-notice]...[/freelay-notice]` blocks if a mail client unwrapped the outer `<div>`.
-  return result.replace(/\[freelay-notice\][\s\S]*?\[\/freelay-notice\]/gi, "");
+  // Strip any residual notice blocks if a mail client unwrapped the outer `<div>`.
+  return result
+    .replace(/\[freelay-notice\][\s\S]*?\[\/freelay-notice\]/gi, "")
+    .replace(
+      /(?:<(?:strong|b)\b[^>]*>)?Freelay Notice(?:<\/(?:strong|b)>)?[\s\S]*?This notice is automatically removed when you reply\./gi,
+      "",
+    );
 }
 
 function scrubCommonOutboundContent(

@@ -1666,7 +1666,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       expect(scrubbedIcsText).toContain("mailto:cc@vendor.example");
     });
 
-    it("SEC-03 & SEC-04: rejects HTML-unsafe external local-parts, escapes HTML substitutions, preserves visible [/freelay-notice], and scrubs NBSP names", async () => {
+    it("SEC-03 & SEC-04: rejects HTML-unsafe external local-parts, escapes HTML substitutions, preserves visible banner footer, and scrubs NBSP names", async () => {
       const cfg = parseConfig(env);
       expect(
         isRoutableExternalAddress('x"><a/href=https://evil.example>@attacker.example', cfg),
@@ -1678,7 +1678,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       const raEmail = await createReverseAlias(alias.id, "o'connor&team@vendor.example");
       const ccRaEmail = await createReverseAlias(alias.id, "alex&co@vendor.example");
 
-      // Inbound HTML-only email generates banner with visible [/freelay-notice] (no display:none)
+      // Inbound HTML-only email generates banner with visible human-readable footer (no display:none or raw bracket tags)
       const inboundHtmlOnly = buildRawMimeMessage({
         authResultsHeaders: ["mx.cloudflare.net; spf=fail; dkim=none; dmarc=fail"],
         from: "Sender <sender@attacker.example>",
@@ -1697,7 +1697,9 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
         await handleEmail(message, env, ctx, mock.sender);
         await waitOnExecutionContext(ctx);
         expect(mock.sent).toHaveLength(1);
-        expect(mock.sent[0].html).toContain("[/freelay-notice]");
+        expect(mock.sent[0].html).toContain("Freelay Notice");
+        expect(mock.sent[0].html).toContain("This notice is automatically removed when you reply.");
+        expect(mock.sent[0].html).not.toContain("[/freelay-notice]");
         expect(mock.sent[0].html).not.toContain("display:none");
       }
 
@@ -1715,11 +1717,19 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
           "> Warning: Sender failed SPF/DKIM/DMARC verification.",
           `> CC reverse-aliases: other@partner.example -> ${ccRaEmail}`,
           "",
+          "> Freelay Notice",
+          "> Warning: Sender failed SPF/DKIM/DMARC verification.",
+          `> CC reverse-aliases: wrapped@partner.example -> ${ccRaEmail},`,
+          "> second@partner.example -> ra_wrapped1234567890abcdef12345678@mail.example.com",
+          "> This notice is automatically removed",
+          "> when you reply.",
+          "",
           "Actual quoted body.",
         ].join("\n"),
         htmlBody: [
           `<p>Signed, Alex\u00a0Rivera. CC: ${ccRaEmail}</p>`,
           `<div style="padding:10px"><strong style="color:red">[freelay-notice]</strong><br>Leaked notice</div>`,
+          `<div style="padding:10px"><strong style="display:block">Freelay Notice</strong><div>Leaked new banner</div><div>This notice is automatically removed when you reply.</div></div>`,
           "<p>Keep this.</p>",
         ].join("\n"),
       });
@@ -1736,10 +1746,15 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
         expect(mock.sent).toHaveLength(1);
         const sent = mock.sent[0];
         expect(sent.text).not.toContain("[freelay-notice]");
+        expect(sent.text).not.toContain("Freelay Notice");
+        expect(sent.text).not.toContain("This notice is automatically removed");
         expect(sent.text).not.toContain("Warning: Sender failed");
+        expect(sent.text).not.toContain("wrapped@partner.example");
         expect(sent.text).not.toMatch(/Rivera/);
         expect(sent.text).toContain("Actual quoted body.");
         expect(sent.html).not.toContain("Leaked notice");
+        expect(sent.html).not.toContain("Leaked new banner");
+        expect(sent.html).not.toContain("Freelay Notice");
         expect(sent.html).not.toMatch(/Rivera/);
         expect(sent.html).toContain("alex&amp;co@vendor.example");
         expect(sent.html).toContain("Keep this.");
