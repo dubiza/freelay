@@ -2,6 +2,7 @@ import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test"
 import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import worker from "../src/index";
+import { adminFetch } from "./admin-helper";
 import { normalizeRateLimitKey } from "../src/api/middleware";
 import {
   isRoutableExternalAddress,
@@ -33,7 +34,7 @@ async function createAlias(
   localPart: string,
   note = "",
 ): Promise<{ id: string; email: string; local_part: string; domain: string }> {
-  const res = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+  const res = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -49,7 +50,7 @@ async function createAlias(
 }
 
 async function createReverseAlias(aliasId: string, recipientEmail: string): Promise<string> {
-  const res = await exports.default.fetch(`${BASE_URL}/api/manage/reverse-alias`, {
+  const res = await adminFetch(`${BASE_URL}/api/manage/reverse-alias`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -377,7 +378,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
         expect(validateLocalPart(bad, "mail.example.com").valid).toBe(false);
         expect(validateCatchAllPattern(bad).valid).toBe(false);
 
-        const apiRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+        const apiRes = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -400,7 +401,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
         ).rejects.toThrow();
       }
 
-      const raDotRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      const raDotRes = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -424,7 +425,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
         ["percent_literal", "percent_literal@mail.example.com"],
         ["C:\\Users", "backslash-note@mail.example.com"],
       ] as const) {
-        const searchRes = await exports.default.fetch(
+        const searchRes = await adminFetch(
           `${BASE_URL}/api/manage/aliases?search=${encodeURIComponent(query)}`,
           { headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` } },
         );
@@ -438,14 +439,14 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       }
 
       // Delete `go-doomed` -> creates tombstone
-      const delRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases/${doomed.id}`, {
+      const delRes = await adminFetch(`${BASE_URL}/api/manage/aliases/${doomed.id}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` },
       });
       expect(delRes.status).toBe(200);
 
       // Add matching rule `go-*` and test both "rules" and "all" modes
-      await exports.default.fetch(`${BASE_URL}/api/manage/catch-all/rules`, {
+      await adminFetch(`${BASE_URL}/api/manage/catch-all/rules`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -463,7 +464,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       });
 
       for (const mode of ["rules", "all"] as const) {
-        await exports.default.fetch(`${BASE_URL}/api/manage/catch-all`, {
+        await adminFetch(`${BASE_URL}/api/manage/catch-all`, {
           method: "PUT",
           headers: {
             Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -511,7 +512,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
 
       for (let i = 0; i < adminEndpoints.length; i += 1) {
         const ep = adminEndpoints[i];
-        const res = await exports.default.fetch(`${BASE_URL}${ep.path}`, {
+        const res = await adminFetch(`${BASE_URL}${ep.path}`, {
           method: ep.method,
           headers: {
             Authorization: `Bearer ${env.BITWARDEN_API_KEY}`,
@@ -524,7 +525,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       }
 
       // Empty Authorization: Bearer  and Authentication: email:
-      const emptyBearer = await exports.default.fetch(`${BASE_URL}/api/alias/random/new`, {
+      const emptyBearer = await adminFetch(`${BASE_URL}/api/alias/random/new`, {
         method: "POST",
         headers: {
           Authorization: "Bearer ",
@@ -533,7 +534,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       });
       expect(emptyBearer.status).toBe(401);
 
-      const emptyColonAuth = await exports.default.fetch(`${BASE_URL}/api/alias/random/new`, {
+      const emptyColonAuth = await adminFetch(`${BASE_URL}/api/alias/random/new`, {
         method: "POST",
         headers: {
           Authentication: "email:",
@@ -544,7 +545,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
     });
 
     it("enforces CSRF with mismatched Origin, Sec-Fetch-Site: cross-site, and missing both on cookie POST", async () => {
-      const loginRes = await exports.default.fetch(`${BASE_URL}/login`, {
+      const loginRes = await adminFetch(`${BASE_URL}/login`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -572,7 +573,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
 
       for (let i = 0; i < csrfFailCases.length; i += 1) {
         const tc = csrfFailCases[i];
-        const res = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+        const res = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
           method: "POST",
           headers: {
             Cookie: cookie,
@@ -598,7 +599,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       }
 
       // PROBE: Malformed percent-encoding in DELETE /api/manage/catch-all/blocked/:localPart
-      const malformedRes = await exports.default.fetch(
+      const malformedRes = await adminFetch(
         `${BASE_URL}/api/manage/catch-all/blocked/%ZZ`,
         {
           method: "DELETE",
@@ -1137,7 +1138,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
 
     it("MED-3 & MED-4: enforces HTTPS/HSTS/no-store/nosniff, fails closed on <32-char or identical secrets, and isolates HKDF keys + HMAC_SECRET", async () => {
       // 1. Non-loopback http:// GET -> 308, POST -> 403
-      const httpGet = await exports.default.fetch("http://freelay.example.com/api/manage/aliases?foo=1", {
+      const httpGet = await adminFetch("http://freelay.example.com/api/manage/aliases?foo=1", {
         method: "GET",
         redirect: "manual",
       });
@@ -1145,7 +1146,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       expect(httpGet.headers.get("Location")).toBe("https://freelay.example.com/api/manage/aliases?foo=1");
       expect(httpGet.headers.get("Cache-Control")).toBe("no-store");
 
-      const httpPost = await exports.default.fetch("http://freelay.example.com/login", {
+      const httpPost = await adminFetch("http://freelay.example.com/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ api_key: env.ADMIN_API_KEY }),
@@ -1153,11 +1154,11 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       expect(httpPost.status).toBe(403);
 
       // 2. Loopback http://localhost works & issues non-Secure cookie
-      const localGet = await exports.default.fetch("http://localhost/");
+      const localGet = await adminFetch("http://localhost/");
       expect(localGet.status).toBe(200);
       expect(localGet.headers.get("Strict-Transport-Security")).toBeNull();
 
-      const localLogin = await exports.default.fetch("http://localhost/login", {
+      const localLogin = await adminFetch("http://localhost/login", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1170,19 +1171,19 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       expect(localCookie.startsWith("freelay_session=")).toBe(true);
       expect(localLogin.headers.get("Set-Cookie")).not.toContain("Secure");
 
-      const localAuthed = await exports.default.fetch("http://localhost/api/manage/aliases", {
+      const localAuthed = await adminFetch("http://localhost/api/manage/aliases", {
         headers: { Cookie: localCookie },
       });
       expect(localAuthed.status).toBe(200);
 
       // 3. HTTPS security headers
-      const httpsUi = await exports.default.fetch(`${BASE_URL}/`);
+      const httpsUi = await adminFetch(`${BASE_URL}/`);
       expect(httpsUi.status).toBe(200);
       expect(httpsUi.headers.get("Strict-Transport-Security")).toBe("max-age=63072000; includeSubDomains");
       expect(httpsUi.headers.get("X-Content-Type-Options")).toBe("nosniff");
       expect(httpsUi.headers.get("Cache-Control")).toBe("no-store");
 
-      const httpsApi = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      const httpsApi = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
         headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` },
       });
       expect(httpsApi.status).toBe(200);
@@ -1226,35 +1227,31 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       // HTTP fail-closed (500 on auth/login, 403 on unsubscribe) when deployed with misconfigured secrets
       {
         const ctx = createExecutionContext();
-        const apiMisconfig = await worker.fetch(
-          new Request(`${BASE_URL}/api/manage/aliases`, {
-            headers: { Authorization: `Bearer ${shortSecret}` },
-          }),
-          { ...env, ADMIN_API_KEY: shortSecret },
-          ctx,
+        const apiMisconfig = await adminFetch(
+          `${BASE_URL}/api/manage/aliases`,
+          { headers: { Authorization: `Bearer ${shortSecret}` } },
+          { ADMIN_API_KEY: shortSecret },
         );
         expect(apiMisconfig.status).toBe(500);
 
-        const loginMisconfig = await worker.fetch(
-          new Request(`${BASE_URL}/login`, {
+        const loginMisconfig = await adminFetch(
+          `${BASE_URL}/login`,
+          {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
               "CF-Connecting-IP": "203.0.113.11",
             },
             body: JSON.stringify({ api_key: env.ADMIN_API_KEY }),
-          }),
-          { ...env, HMAC_SECRET: shortSecret },
-          ctx,
+          },
+          { HMAC_SECRET: shortSecret },
         );
         expect(loginMisconfig.status).toBe(500);
 
-        const identicalKeys = await worker.fetch(
-          new Request(`${BASE_URL}/api/manage/aliases`, {
-            headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` },
-          }),
-          { ...env, BITWARDEN_API_KEY: env.ADMIN_API_KEY },
-          ctx,
+        const identicalKeys = await adminFetch(
+          `${BASE_URL}/api/manage/aliases`,
+          { headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` } },
+          { BITWARDEN_API_KEY: env.ADMIN_API_KEY },
         );
         expect(identicalKeys.status).toBe(500);
 
@@ -1294,13 +1291,13 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
     it("MED-5 & MED-6: enforces Bitwarden tombstone containment, ALIAS_LIMITER 429, 413 body bounds, unverified CC skip, and bounded repo queries", async () => {
       // 1. Bitwarden cannot clear tombstones; Admin can
       const doomed = await createAlias("bw-tombstone-target");
-      const delRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases/${doomed.id}`, {
+      const delRes = await adminFetch(`${BASE_URL}/api/manage/aliases/${doomed.id}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` },
       });
       expect(delRes.status).toBe(200);
 
-      const bwCustomRes = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const bwCustomRes = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${env.BITWARDEN_API_KEY}`,
@@ -1311,7 +1308,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       });
       expect(bwCustomRes.status).toBe(409);
 
-      const bwNonCustomRes = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const bwNonCustomRes = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${env.BITWARDEN_API_KEY}`,
@@ -1329,7 +1326,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
 
       // 2. >16 KB JSON and form bodies return 413 (both Content-Length and chunked stream)
       const hugeJson = JSON.stringify({ local_part: "ok", note: "a".repeat(16_500) });
-      const hugeManageRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      const hugeManageRes = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -1341,7 +1338,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       expect(hugeManageRes.status).toBe(413);
 
       const hugeForm = `api_key=${"k".repeat(16_500)}`;
-      const hugeLoginRes = await exports.default.fetch(`${BASE_URL}/login`, {
+      const hugeLoginRes = await adminFetch(`${BASE_URL}/login`, {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
@@ -1361,7 +1358,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
           controller.close();
         },
       });
-      const hugeStreamBwRes = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const hugeStreamBwRes = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${env.BITWARDEN_API_KEY}`,
@@ -1375,7 +1372,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       // 3. ALIAS_LIMITER enforces 429 on isolated IP after 30 alias creations
       let saw429 = false;
       for (let i = 0; i < 32; i += 1) {
-        const res = await exports.default.fetch(`${BASE_URL}/api/alias/random/new`, {
+        const res = await adminFetch(`${BASE_URL}/api/alias/random/new`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${env.BITWARDEN_API_KEY}`,
@@ -1434,7 +1431,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
 
     it("LOW-2 & LOW-3: revokes stolen cookies on logout via session_epoch, rotates unsub_version on re-enable, rate-limits bad unsub, and normalizes IPv6 /64", async () => {
       // 1. session_epoch logout revocation
-      const loginRes = await exports.default.fetch(`${BASE_URL}/login`, {
+      const loginRes = await adminFetch(`${BASE_URL}/login`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1445,12 +1442,12 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       expect(loginRes.status).toBe(200);
       const stolenCookie = (loginRes.headers.get("Set-Cookie") ?? "").split(";")[0];
 
-      const beforeLogout = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      const beforeLogout = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
         headers: { Cookie: stolenCookie },
       });
       expect(beforeLogout.status).toBe(200);
 
-      const logoutRes = await exports.default.fetch(`${BASE_URL}/logout`, {
+      const logoutRes = await adminFetch(`${BASE_URL}/logout`, {
         method: "POST",
         headers: {
           Cookie: stolenCookie,
@@ -1460,7 +1457,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       expect(logoutRes.status).toBe(200);
 
       // Stolen cookie is immediately invalid on API & UI
-      const afterLogoutApi = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      const afterLogoutApi = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
         headers: {
           Cookie: stolenCookie,
           "CF-Connecting-IP": "203.0.113.31",
@@ -1468,15 +1465,15 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       });
       expect(afterLogoutApi.status).toBe(401);
 
-      const afterLogoutUi = await exports.default.fetch(`${BASE_URL}/`, {
+      const afterLogoutUi = await adminFetch(`${BASE_URL}/`, {
         headers: { Cookie: stolenCookie },
       });
       expect(afterLogoutUi.status).toBe(200);
       const uiHtml = await afterLogoutUi.text();
-      expect(uiHtml).toContain("Admin Sign In");
+      expect(uiHtml).toContain("First-Time Passkey Setup");
 
       // Re-login works with incremented epoch
-      const reloginRes = await exports.default.fetch(`${BASE_URL}/login`, {
+      const reloginRes = await adminFetch(`${BASE_URL}/login`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1486,7 +1483,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       });
       expect(reloginRes.status).toBe(200);
       const newCookie = (reloginRes.headers.get("Set-Cookie") ?? "").split(";")[0];
-      const reloginApi = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      const reloginApi = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
         headers: { Cookie: newCookie },
       });
       expect(reloginApi.status).toBe(200);
@@ -1501,7 +1498,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       });
       expect(muteRes.status).toBe(200);
 
-      const reenableRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases/${alias.id}`, {
+      const reenableRes = await adminFetch(`${BASE_URL}/api/manage/aliases/${alias.id}`, {
         method: "PATCH",
         headers: {
           Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -1776,7 +1773,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       // 2. Cross-origin POST /login returns 403 without exhausting victim IP AUTH_LIMITER
       const victimIp = "203.0.113.150";
       for (let i = 0; i < 12; i += 1) {
-        const crossOriginRes = await exports.default.fetch(`${BASE_URL}/login`, {
+        const crossOriginRes = await adminFetch(`${BASE_URL}/login`, {
           method: "POST",
           headers: {
             "Content-Type": "application/x-www-form-urlencoded",
@@ -1788,7 +1785,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
         expect(crossOriginRes.status).toBe(403);
       }
 
-      const validSameOriginLogin = await exports.default.fetch(`${BASE_URL}/login`, {
+      const validSameOriginLogin = await adminFetch(`${BASE_URL}/login`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1803,7 +1800,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       const uiAttackerIp = "203.0.113.151";
       let sawGet429 = false;
       for (let i = 0; i < 12; i += 1) {
-        const res = await exports.default.fetch(`${BASE_URL}/`, {
+        const res = await adminFetch(`${BASE_URL}/`, {
           headers: {
             Cookie: "__Host-freelay_session=v2.1.9999999999.0123456789abcdef." + "0".repeat(64),
             "CF-Connecting-IP": uiAttackerIp,
@@ -1862,7 +1859,7 @@ describe("Gate 2 Challenge: Empirical Security & Boundary Probes", () => {
       const doomed = await createAlias("atomic-tomb");
       await createReverseAlias(doomed.id, "contact@partner.example");
 
-      const delRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases/${doomed.id}`, {
+      const delRes = await adminFetch(`${BASE_URL}/api/manage/aliases/${doomed.id}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` },
       });

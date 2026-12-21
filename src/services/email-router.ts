@@ -23,11 +23,13 @@ import type {
   EmailSender,
   OutboundAttachment,
   SendEmailPayload,
+  TrackerStripResultStats,
 } from "../types";
 import { matchesCatchAllPattern, validateLocalPart } from "./alias-generator";
 import { isDomainAligned, parseTopAuthenticationResults } from "./auth-headers";
 import { CloudflareEmailSender } from "./cloudflare-sender";
 import { generateReverseAliasToken, signUnsubscribeToken } from "./crypto";
+import { stripEmailTrackers } from "./tracker-stripper";
 
 const DEFAULT_HEADER_BUDGET_BYTES = 16_384;
 const MAX_REFERENCES_IDS = 25;
@@ -570,6 +572,36 @@ async function handleInboundFlow(
   let textBody = parsed.text;
   let htmlBody = parsed.html;
 
+  // Strip spy pixels and link trackers fail-open before banner injection so malformed HTML
+  // never causes email delivery failures, and keep the visible [freelay-notice] banner clean.
+  let trackerStats: TrackerStripResultStats = {
+    pixelsStripped: 0,
+    paramsStripped: 0,
+    redirectsUnwrapped: 0,
+    linksCleaned: 0,
+  };
+  const trackerMode = await repo.getTrackerStrippingMode(
+    config.defaultTrackerStrippingMode,
+  );
+  if (trackerMode !== "disabled" && ((htmlBody && htmlBody.length > 0) || (textBody && textBody.length > 0))) {
+    try {
+      const stripped = await stripEmailTrackers({
+        html: htmlBody,
+        text: textBody,
+        mode: trackerMode,
+      });
+      htmlBody = stripped.html;
+      textBody = stripped.text;
+      trackerStats = stripped.stats;
+    } catch (err) {
+      logStructured("warn", "tracker_strip_error", {
+        aliasId: alias.id,
+        mode: trackerMode,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   if (bannerNotes.length > 0) {
     const textBanner = `[freelay-notice]\n${bannerNotes.join("\n")}\n[/freelay-notice]`;
     textBody = textBody && textBody.length > 0 ? `${textBanner}\n\n${textBody}` : textBanner;
@@ -587,6 +619,15 @@ async function handleInboundFlow(
   const rawHeaders: Record<string, string> = {
     "X-Relay-Processed": "inbound",
   };
+
+  if (
+    trackerStats.pixelsStripped > 0 ||
+    trackerStats.paramsStripped > 0 ||
+    trackerStats.redirectsUnwrapped > 0
+  ) {
+    rawHeaders["X-Freelay-Trackers-Stripped"] =
+      `pixels=${trackerStats.pixelsStripped}; params=${trackerStats.paramsStripped}; redirects=${trackerStats.redirectsUnwrapped}`;
+  }
 
   if (config.publicBaseUrl && config.hmacSecret) {
     const unsubToken = await signUnsubscribeToken(
@@ -694,7 +735,7 @@ async function handleInboundFlow(
 
   // Isolate telemetry from delivery so a post-send D1 failure never causes duplicate forwarding.
   ctx.waitUntil(
-    repo.incrementInbound(alias.id).catch((err) => {
+    repo.incrementInbound(alias.id, trackerStats).catch((err) => {
       logStructured("error", "inbound_stats_error", {
         aliasId: alias.id,
         error: err instanceof Error ? err.message : String(err),

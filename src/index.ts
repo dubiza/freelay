@@ -1,22 +1,10 @@
 import { Hono } from "hono";
-import { registerBitwardenRoutes } from "./api/bitwarden";
-import { registerManagementRoutes } from "./api/management";
-import {
-  applyUiSecurityHeaders,
-  buildClearSessionCookie,
-  checkAuthRateLimit,
-  isLoopbackHostname,
-  jsonError,
-  parseSessionCookie,
-} from "./api/middleware";
+import { isLoopbackHostname, jsonError } from "./api/middleware";
 import { registerUnsubscribeRoutes } from "./api/unsubscribe";
-import { logStructured, parseConfig, validateSecretConfiguration } from "./config";
-import { FreelayRepository } from "./db/repository";
+import { logStructured } from "./config";
 import { handleBounceQueue } from "./services/bounce-handler";
-import { generateCspNonce, verifySessionToken } from "./services/crypto";
 import { handleEmail } from "./services/email-router";
 import type { CloudflareEmailEvent } from "./types";
-import { renderDashboardHtml } from "./ui/dashboard";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -70,65 +58,15 @@ app.onError((err, c) => {
   return c.json({ error: "Internal server error" }, 500);
 });
 
-app.get("/", async (c) => {
-  const secretCheck = validateSecretConfiguration(c.env);
-  if (!secretCheck.valid) {
-    logStructured("error", "auth_misconfigured", {
-      reason: secretCheck.reason,
-      path: "/",
-    });
-    return jsonError(500, "Server authentication misconfigured");
-  }
-
-  const config = parseConfig(c.env);
-  const sessionToken = parseSessionCookie(
-    c.req.header("Cookie") ?? null,
-    c.req.url,
-  );
-  const expectedEpoch = await new FreelayRepository(c.env.DB).getSessionEpoch();
-  let authenticated = false;
-  let clearInvalidCookie = false;
-
-  if (sessionToken) {
-    authenticated = await verifySessionToken(config.hmacSecret, sessionToken, {
-      expectedEpoch,
-    });
-    if (!authenticated) {
-      const rateLimited = await checkAuthRateLimit(c.req.raw, c.env);
-      if (rateLimited) {
-        return rateLimited;
-      }
-      clearInvalidCookie = true;
-    }
-  }
-
-  const isHttps = new URL(c.req.url).protocol === "https:";
-  const nonce = generateCspNonce();
-  const headers = new Headers({
-    "Content-Type": "text/html; charset=utf-8",
-  });
-  applyUiSecurityHeaders(headers, nonce, isHttps);
-  if (clearInvalidCookie) {
-    headers.set("Set-Cookie", buildClearSessionCookie(c.req.url));
-  }
-
-  const htmlBody = renderDashboardHtml({
-    authenticated,
-    nonce,
-    aliasDomain: config.aliasDomain,
-    publicBaseUrl: config.publicBaseUrl,
-  });
-
-  return new Response(htmlBody, { status: 200, headers });
-});
-
-registerBitwardenRoutes(app);
-registerManagementRoutes(app);
+// Public Worker intentionally exposes ONLY RFC 8058 1-click unsubscribe links over HTTP.
+// Admin UI, management API, and Bitwarden endpoints run exclusively on the private Tailscale server.
 registerUnsubscribeRoutes(app);
 
+app.notFound((c) => c.json({ error: "Not found" }, 404));
+
 /**
- * Cloudflare Worker entrypoint wiring HTTP (`fetch`), Email Routing (`email`),
- * and Email Sending bounce/complaint Queue events (`queue`).
+ * Public Cloudflare Worker entrypoint wiring minimal HTTP (`fetch`, unsubscribe only),
+ * Email Routing (`email`), and Email Sending bounce/complaint Queue events (`queue`).
  */
 export default {
   fetch(

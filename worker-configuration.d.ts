@@ -9,6 +9,7 @@ interface __BaseEnv_Env {
 	ALIAS_DOMAIN: "mail.example.com";
 	PUBLIC_BASE_URL: "https://freelay.example.com";
 	DEFAULT_CATCH_ALL_MODE: "disabled";
+	DEFAULT_TRACKER_STRIPPING_MODE: "full";
 	ALIAS_PREFIX_MODE: "hostname";
 	MAX_PARSE_BYTES: "15728640";
 	ALLOW_RAW_FORWARD_FALLBACK: "false";
@@ -24,7 +25,7 @@ type StringifyValues<EnvType extends Record<string, unknown>> = {
 	[Binding in keyof EnvType]: EnvType[Binding] extends string ? EnvType[Binding] : string;
 };
 declare namespace NodeJS {
-	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "ALIAS_DOMAIN" | "PUBLIC_BASE_URL" | "DEFAULT_CATCH_ALL_MODE" | "ALIAS_PREFIX_MODE" | "MAX_PARSE_BYTES" | "ALLOW_RAW_FORWARD_FALLBACK">> {}
+	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "ALIAS_DOMAIN" | "PUBLIC_BASE_URL" | "DEFAULT_CATCH_ALL_MODE" | "DEFAULT_TRACKER_STRIPPING_MODE" | "ALIAS_PREFIX_MODE" | "MAX_PARSE_BYTES" | "ALLOW_RAW_FORWARD_FALLBACK">> {}
 }
 declare module "*.txt" {
 	const value: string;

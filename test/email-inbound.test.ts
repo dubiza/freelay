@@ -1,6 +1,7 @@
 import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { adminFetch } from "./admin-helper";
 import worker from "../src/index";
 import { verifyUnsubscribeToken } from "../src/services/crypto";
 import { handleEmail } from "../src/services/email-router";
@@ -14,7 +15,7 @@ import {
 const BASE_URL = "https://freelay.example.com";
 
 async function createTestAlias(localPart: string, note = "Test alias"): Promise<string> {
-  const res = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+  const res = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -144,7 +145,7 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
     }
 
     // 2. Mode "rules": create rules `go-*` and `*.vip`, switch mode to "rules"
-    const setRulesMode = await exports.default.fetch(`${BASE_URL}/api/manage/catch-all`, {
+    const setRulesMode = await adminFetch(`${BASE_URL}/api/manage/catch-all`, {
       method: "PUT",
       headers: {
         Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -155,7 +156,7 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
     expect(setRulesMode.status).toBe(200);
 
     for (const pattern of ["go-*", "*.vip"]) {
-      const r = await exports.default.fetch(`${BASE_URL}/api/manage/catch-all/rules`, {
+      const r = await adminFetch(`${BASE_URL}/api/manage/catch-all/rules`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -206,13 +207,13 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
 
     // 3. Mode "all": auto-creates valid unknown addresses, still rejects tombstones & reserved names
     const doomedId = await createTestAlias("tombstoned", "Delete me");
-    const delRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases/${doomedId}`, {
+    const delRes = await adminFetch(`${BASE_URL}/api/manage/aliases/${doomedId}`, {
       method: "DELETE",
       headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` },
     });
     expect(delRes.status).toBe(200);
 
-    const setAllMode = await exports.default.fetch(`${BASE_URL}/api/manage/catch-all`, {
+    const setAllMode = await adminFetch(`${BASE_URL}/api/manage/catch-all`, {
       method: "PUT",
       headers: {
         Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -522,7 +523,7 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
 
   it("silently drops disabled aliases and messages carrying X-Relay-Processed", async () => {
     const aliasId = await createTestAlias("mutedalias");
-    const patchRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases/${aliasId}`, {
+    const patchRes = await adminFetch(`${BASE_URL}/api/manage/aliases/${aliasId}`, {
       method: "PATCH",
       headers: {
         Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -757,5 +758,141 @@ describe("Flow A: Inbound email routing (External -> Alias -> OWNER_EMAIL)", () 
     expect(raRows.results.map((r) => r.recipient_email)).toEqual([
       "billing@vendor.example",
     ]);
+  });
+
+  it("strips spy pixels, CSS beacons, UTMs, and static redirects by default without polluting [freelay-notice], and records D1 metrics", async () => {
+    const aliasId = await createTestAlias("privacy-in", "Newsletter");
+    const rawMime = buildRawMimeMessage({
+      authResultsHeaders: [
+        "mx.cloudflare.net; spf=pass smtp.mailfrom=news.example.org; dkim=pass header.d=news.example.org; dmarc=pass header.from=news.example.org",
+      ],
+      from: "News <digest@news.example.org>",
+      to: "privacy-in@mail.example.com",
+      subject: "Weekly Digest",
+      textBody: "Read more: https://example.org/post?id=9&utm_source=email&fbclid=xyz123",
+      htmlBody:
+        '<html><head><style>table > tr { color: #222; } .t { background-image: url("https://email.news.example.org/wf/open?upn=tok123"); }</style></head>' +
+        '<body><p>Story</p><img src="https://u99.ct.sendgrid.net/wf/open?upn=px1">' +
+        '<a href="https://www.google.com/url?q=https%3A%2F%2Fexample.org%2Fstory%3Fref%3Dtop%26utm_medium%3Demail%23lead">Read</a></body></html>',
+    });
+
+    const { message, rejectReasons } = createForwardableEmailMessage({
+      from: "digest@news.example.org",
+      to: "privacy-in@mail.example.com",
+      rawMime,
+    });
+    const mock = createMockEmailSender();
+    const ctx = createExecutionContext();
+
+    await handleEmail(message, env, ctx, mock.sender);
+    await waitOnExecutionContext(ctx);
+
+    expect(rejectReasons).toEqual([]);
+    expect(mock.sent).toHaveLength(1);
+    const payload = mock.sent[0];
+    expect(payload.html).not.toContain("sendgrid.net");
+    expect(payload.html).not.toContain("email.news.example.org/wf/open");
+    expect(payload.html).toContain("table > tr { color: #222; }");
+    expect(payload.html).toContain('href="https://example.org/story?ref=top#lead"');
+    expect(payload.html).not.toContain("[freelay-notice]");
+    expect(payload.text).toBe("Read more: https://example.org/post?id=9");
+    expect(payload.text).not.toContain("[freelay-notice]");
+    expect(payload.headers?.["X-Freelay-Trackers-Stripped"]).toBe(
+      "pixels=2; params=3; redirects=1",
+    );
+
+    const aliasRow = await env.DB.prepare(
+      "SELECT pixels_stripped_count, links_cleaned_count FROM aliases WHERE id = ?",
+    )
+      .bind(aliasId)
+      .first<{ pixels_stripped_count: number; links_cleaned_count: number }>();
+    expect(aliasRow?.pixels_stripped_count).toBe(2);
+    expect(aliasRow?.links_cleaned_count).toBe(2);
+
+    const statsRow = await env.DB.prepare(
+      "SELECT emails_cleaned, pixels_stripped, params_stripped, redirects_unwrapped FROM tracker_stats WHERE id = 1",
+    ).first<{
+      emails_cleaned: number;
+      pixels_stripped: number;
+      params_stripped: number;
+      redirects_unwrapped: number;
+    }>();
+    expect(statsRow?.emails_cleaned).toBe(1);
+    expect(statsRow?.pixels_stripped).toBe(2);
+    expect(statsRow?.params_stripped).toBe(3);
+    expect(statsRow?.redirects_unwrapped).toBe(1);
+  });
+
+  it("honors live tracker protection mode switches (pixels_only and disabled)", async () => {
+    await createTestAlias("privacy-modes");
+    const htmlBody =
+      '<img src="https://u1.ct.sendgrid.net/wf/open?upn=abc">' +
+      '<a href="https://example.org/?utm_source=test">Link</a>';
+    const textBody = "See https://example.org/?utm_campaign=fall";
+
+    // Switch to pixels_only via management API
+    const pixelsOnlyRes = await adminFetch(`${BASE_URL}/api/manage/tracker-protection`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${env.ADMIN_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ mode: "pixels_only" }),
+    });
+    expect(pixelsOnlyRes.status).toBe(200);
+
+    const rawMime = buildRawMimeMessage({
+      authResultsHeaders: [
+        "mx.cloudflare.net; spf=pass smtp.mailfrom=news.example.org; dkim=pass header.d=news.example.org; dmarc=pass header.from=news.example.org",
+      ],
+      from: "News <digest@news.example.org>",
+      to: "privacy-modes@mail.example.com",
+      subject: "Mode Test",
+      textBody,
+      htmlBody,
+    });
+
+    const first = createForwardableEmailMessage({
+      from: "digest@news.example.org",
+      to: "privacy-modes@mail.example.com",
+      rawMime,
+    });
+    const mock1 = createMockEmailSender();
+    const ctx1 = createExecutionContext();
+    await handleEmail(first.message, env, ctx1, mock1.sender);
+    await waitOnExecutionContext(ctx1);
+
+    expect(mock1.sent[0].html).not.toContain("sendgrid.net");
+    expect(mock1.sent[0].html).toContain("utm_source=test");
+    expect(mock1.sent[0].text).toContain("utm_campaign=fall");
+    expect(mock1.sent[0].headers?.["X-Freelay-Trackers-Stripped"]).toBe(
+      "pixels=1; params=0; redirects=0",
+    );
+
+    // Switch to disabled via management API
+    const disabledRes = await adminFetch(`${BASE_URL}/api/manage/tracker-protection`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${env.ADMIN_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ mode: "disabled" }),
+    });
+    expect(disabledRes.status).toBe(200);
+
+    const second = createForwardableEmailMessage({
+      from: "digest@news.example.org",
+      to: "privacy-modes@mail.example.com",
+      rawMime,
+    });
+    const mock2 = createMockEmailSender();
+    const ctx2 = createExecutionContext();
+    await handleEmail(second.message, env, ctx2, mock2.sender);
+    await waitOnExecutionContext(ctx2);
+
+    expect(mock2.sent[0].html).toContain("sendgrid.net");
+    expect(mock2.sent[0].html).toContain("utm_source=test");
+    expect(mock2.sent[0].text).toContain("utm_campaign=fall");
+    expect(mock2.sent[0].headers?.["X-Freelay-Trackers-Stripped"]).toBeUndefined();
   });
 });

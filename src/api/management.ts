@@ -22,7 +22,7 @@ import {
   signSessionToken,
   verifySessionToken,
 } from "../services/crypto";
-import type { AliasRecord, CatchAllMode } from "../types";
+import type { AliasRecord, CatchAllMode, TrackerStrippingMode } from "../types";
 import {
   MAX_HTTP_BODY_BYTES,
   PayloadTooLargeError,
@@ -456,6 +456,47 @@ export function registerManagementRoutes(app: Hono<{ Bindings: Env }>): void {
       },
       200,
     );
+  });
+
+  app.get("/api/manage/tracker-protection", async (c) => {
+    const auth = await authenticateRequest(c.req.raw, c.env, "admin");
+    if (!auth.ok) {
+      return auth.response;
+    }
+
+    const config = parseConfig(c.env);
+    const repo = new FreelayRepository(c.env.DB);
+    const trackerConfig = await repo.getTrackerProtectionConfig(
+      config.defaultTrackerStrippingMode,
+    );
+    return c.json(trackerConfig, 200);
+  });
+
+  app.put("/api/manage/tracker-protection", async (c) => {
+    const auth = await authenticateRequest(c.req.raw, c.env, "admin");
+    if (!auth.ok) {
+      return auth.response;
+    }
+
+    const parsedBody = await tryReadJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return parsedBody.response;
+    }
+    const mode = parsedBody.body?.mode;
+    if (mode !== "disabled" && mode !== "pixels_only" && mode !== "full") {
+      return c.json(
+        { error: "mode must be one of disabled, pixels_only, or full" },
+        422,
+      );
+    }
+
+    const config = parseConfig(c.env);
+    const repo = new FreelayRepository(c.env.DB);
+    await repo.setTrackerStrippingMode(mode as TrackerStrippingMode);
+    const updated = await repo.getTrackerProtectionConfig(
+      config.defaultTrackerStrippingMode,
+    );
+    return c.json(updated, 200);
   });
 
   app.get("/api/manage/catch-all", async (c) => {

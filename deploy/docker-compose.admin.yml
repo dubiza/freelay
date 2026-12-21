@@ -1,0 +1,21 @@
+services:
+  freelay-admin:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.admin
+    container_name: freelay-admin
+    restart: unless-stopped
+    env_file:
+      - ../.env.admin
+    environment:
+      # Bind inside container to 0.0.0.0, but publish ONLY to host loopback 127.0.0.1
+      ADMIN_HOST: "0.0.0.0"
+      ALLOW_NON_LOOPBACK_BIND: "true"
+      ADMIN_PORT: "8787"
+    ports:
+      - "127.0.0.1:8787:8787"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

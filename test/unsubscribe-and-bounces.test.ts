@@ -5,6 +5,7 @@ import {
 } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { adminFetch } from "./admin-helper";
 import worker from "../src/index";
 import { handleBounceQueue } from "../src/services/bounce-handler";
 import { signUnsubscribeToken } from "../src/services/crypto";
@@ -14,7 +15,7 @@ import { createMockEmailSender } from "./fixtures/mime-messages";
 const BASE_URL = "https://freelay.example.com";
 
 async function createAlias(localPart: string): Promise<{ id: string; email: string }> {
-  const res = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+  const res = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -87,7 +88,7 @@ describe("RFC 8058 1-Click Unsubscribe & Bounce/Complaint Queue Handler", () => 
       expect(badPost.status).toBe(403);
 
       // Delete alias -> valid HMAC now returns 404
-      await exports.default.fetch(`${BASE_URL}/api/manage/aliases/${alias.id}`, {
+      await adminFetch(`${BASE_URL}/api/manage/aliases/${alias.id}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` },
       });
@@ -112,7 +113,7 @@ describe("RFC 8058 1-Click Unsubscribe & Bounce/Complaint Queue Handler", () => 
       expect(muteRes.status).toBe(200);
 
       // Re-enable via management PATCH -> increments unsub_version from 1 to 2
-      const reenableRes = await exports.default.fetch(
+      const reenableRes = await adminFetch(
         `${BASE_URL}/api/manage/aliases/${alias.id}`,
         {
           method: "PATCH",

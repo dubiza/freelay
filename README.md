@@ -14,6 +14,7 @@ Designed as a drop-in Apple Hide My Email replacement for a **Firefox + Android 
 - **Inbound Flow (`external -> alias@mail.example.com -> OWNER_EMAIL`, Flow A):**
   - Validates a single `From` header and verifies the topmost `mx.cloudflare.net` `Authentication-Results` header (with RFC 5322 comment stripping), requiring aligned authentication (`dmarc=pass`, or aligned `dmarc=none` with passing SPF/DKIM and DKIM `header.i` alignment); unverified or unaligned mail is tagged with an `[UNVERIFIED]` warning.
   - Upserts an opaque `ra_<token>@mail.example.com` reverse-alias per external sender (and pre-creates tokens for external `Cc` recipients) and re-originates to `OWNER_EMAIL` via `env.OWNER_EMAIL_SENDER` (when configured for platform-level recipient isolation) or `env.EMAIL.send()`.
+  - Runs **Tracker Protection** (`src/services/tracker-stripper.ts`, default `"full"`) via native Rust-backed `HTMLRewriter`: strips spy tracking pixels (ESP domains, CNAME-resilient path patterns, and DOM/CSS + URL-entropy heuristics while protecting `cid:`, `data:`, and static spacer GIFs), CSS `background-image` / `@import` beacons, legacy `background` attributes, tracking stylesheets, UTM/ad/CRM link parameters, and offline static redirect wrappers (zero outbound `fetch()` calls). Records only aggregate integer counters in D1 (`tracker_stats` + per-alias counts) and emits an `X-Freelay-Trackers-Stripped` header without cluttering the visible `[freelay-notice]` banner.
   - Injects an **HKDF-SHA256**-signed RFC 8058 `List-Unsubscribe` + `List-Unsubscribe-Post` header (versioned with per-alias `unsub_version`, stripping external `mailto:` unsubscribes) so Gmail's native **Unsubscribe** button mutes the alias in one tap without leaking `OWNER_EMAIL`.
   - Enforces a pre-stream 15 MB size guard (`MAX_PARSE_BYTES`) and retries attachment send errors body-only before considering fallback. `ALLOW_RAW_FORWARD_FALLBACK` defaults to `"false"` (fail-closed privacy: oversized or unsendable inbound messages are rejected without calling `message.forward()`); opting into `"true"` falls back to `message.forward(OWNER_EMAIL)` while dispatching a threaded `[freelay Security Warning]` email on both `size-limit` and `send-error`.
 - **Outbound Flow (`OWNER_EMAIL -> ra_<token>@mail.example.com -> external`, Flow B):**
@@ -76,7 +77,7 @@ Copy the returned `database_id` into your gitignored **`wrangler.local.jsonc`** 
   ],
 ```
 
-Apply the database migrations (`migrations/0001_init.sql` and `migrations/0002_security_hardening.sql`, which are applied automatically in order) to the remote database:
+Apply the database migrations (`migrations/0001_init.sql` through `migrations/0004_tracker_protection.sql`, which are applied automatically in order) to the remote database:
 
 ```bash
 npx wrangler d1 migrations apply freelay-db --remote -c wrangler.local.jsonc
@@ -102,6 +103,7 @@ Update `"vars"` in **`wrangler.local.jsonc`** for your domain:
 | `ALIAS_DOMAIN` | Domain used for aliases and reverse-aliases. Must be a **zone apex domain** (e.g., `example.com`) for Cloudflare Email Routing's Catch-All → Worker rule (unless a subdomain is configured as its own Cloudflare zone); committed `wrangler.jsonc` uses `mail.example.com` as an offline test placeholder. |
 | `PUBLIC_BASE_URL` | HTTPS origin of the Worker (e.g., `https://freelay.example.com`). Required for RFC 8058 `List-Unsubscribe` URLs and HSTS/HTTPS origin checks. Must start with `https://`. |
 | `DEFAULT_CATCH_ALL_MODE` | Initial fallback policy before overridden in the Web UI (`"disabled"`, `"rules"`, or `"all"`). |
+| `DEFAULT_TRACKER_STRIPPING_MODE` | Initial inbound tracker protection mode before overridden in the Web UI (`"full"` default, `"pixels_only"`, or `"disabled"`). |
 | `ALIAS_PREFIX_MODE` | `"hostname"` prepends extracted site/app brand (e.g., `netflix.a8f3k2@...`); `"random"` generates 8 random characters. |
 | `MAX_PARSE_BYTES` | Maximum raw MIME bytes parsed in-memory (`"15728640"` = 15 MB). |
 | `ALLOW_RAW_FORWARD_FALLBACK` | `"false"` (default, recommended) rejects oversized (>15 MB) or unsendable inbound messages without ever calling `message.forward()`; `"true"` falls back to `message.forward(OWNER_EMAIL)` and dispatches a threaded `[freelay Security Warning]` email on both `size-limit` and `send-error`. |

@@ -1,6 +1,7 @@
 import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { adminFetch } from "./admin-helper";
 import { handleEmail } from "../src/services/email-router";
 import {
   buildGmailReplyFixture,
@@ -15,7 +16,7 @@ async function setupAliasAndReverseAlias(
   localPart: string,
   recipientEmail: string,
 ): Promise<{ aliasId: string; aliasEmail: string; reverseAliasEmail: string }> {
-  const createRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+  const createRes = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -28,7 +29,7 @@ async function setupAliasAndReverseAlias(
     alias: { id: string; email: string };
   };
 
-  const raRes = await exports.default.fetch(`${BASE_URL}/api/manage/reverse-alias`, {
+  const raRes = await adminFetch(`${BASE_URL}/api/manage/reverse-alias`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -330,7 +331,7 @@ describe("Flow B: Outbound reply & cold send (OWNER_EMAIL -> ra_<token> -> Exter
     );
 
     // Create secondary reverse-alias to test secondary ra_ token resolution in quoted bodies
-    const secondaryRaRes = await exports.default.fetch(`${BASE_URL}/api/manage/reverse-alias`, {
+    const secondaryRaRes = await adminFetch(`${BASE_URL}/api/manage/reverse-alias`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -347,7 +348,7 @@ describe("Flow B: Outbound reply & cold send (OWNER_EMAIL -> ra_<token> -> Exter
     };
 
     // Mute alias to verify outbound sending STILL works on disabled aliases
-    await exports.default.fetch(`${BASE_URL}/api/manage/aliases/${aliasId}`, {
+    await adminFetch(`${BASE_URL}/api/manage/aliases/${aliasId}`, {
       method: "PATCH",
       headers: {
         Authorization: `Bearer ${env.ADMIN_API_KEY}`,
@@ -507,7 +508,7 @@ describe("Flow B: Outbound reply & cold send (OWNER_EMAIL -> ra_<token> -> Exter
       "calendar@partner.example",
     );
 
-    const secondaryRaRes = await exports.default.fetch(`${BASE_URL}/api/manage/reverse-alias`, {
+    const secondaryRaRes = await adminFetch(`${BASE_URL}/api/manage/reverse-alias`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${env.ADMIN_API_KEY}`,

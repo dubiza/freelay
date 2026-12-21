@@ -34,11 +34,14 @@ billing@shop.com
    ▼
 freelay Worker
    ├─ Checks alias status & sender SPF/DKIM/DMARC
+   ├─ Strips spy pixels, CSS beacons, UTMs & static redirect wrappers (Tracker Protection)
    ├─ Creates/reuses opaque reply token: ra_9f8k2m4p...@example.com
    └─ Re-sends to owner@gmail.com with Reply-To: ra_9f8k2m4p...@example.com
    ▼
 Your Gmail Inbox
 ```
+
+> **Tracker Protection (On by Default):** Open the **Tracker Protection** panel in the dashboard to switch modes live (**Off**, **Pixels Only**, or **Full Protection**) and view lifetime counters (**Spy Pixels Blocked**, **Params Stripped**, **Redirects Unwrapped**, and **Emails Cleaned**) plus per-alias badges. No URLs or email content are ever stored, and the visible `[freelay-notice]` banner stays clean (details are placed in an `X-Freelay-Trackers-Stripped` header).
 
 ### Replying or Sending (Outbound)
 

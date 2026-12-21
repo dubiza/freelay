@@ -5,6 +5,9 @@ import type {
   CatchAllRuleRecord,
   ReverseAliasRecord,
   ReverseAliasWithAlias,
+  TrackerProtectionConfig,
+  TrackerStrippingMode,
+  TrackerStripResultStats,
 } from "../types";
 
 interface AliasRow {
@@ -18,6 +21,8 @@ interface AliasRow {
   source_hostname: string;
   inbound_count: number;
   outbound_count: number;
+  pixels_stripped_count: number;
+  links_cleaned_count: number;
   last_used_at: string | null;
   created_at: string;
 }
@@ -50,6 +55,8 @@ interface JoinedReverseAliasRow {
   a_source_hostname: string;
   a_inbound_count: number;
   a_outbound_count: number;
+  a_pixels_stripped_count: number;
+  a_links_cleaned_count: number;
   a_last_used_at: string | null;
   a_created_at: string;
 }
@@ -353,14 +360,60 @@ export class FreelayRepository {
 
   /**
    * Increments the inbound delivery counter and refreshes `last_used_at` on an alias.
+   *
+   * When tracker stripping removed at least one pixel/param/redirect, atomically records
+   * per-alias counters and the lifetime single-row `tracker_stats` rollup in a single D1 batch.
    */
-  async incrementInbound(aliasId: string): Promise<void> {
-    await this.db
+  async incrementInbound(
+    aliasId: string,
+    trackerStats?: TrackerStripResultStats,
+  ): Promise<void> {
+    const hasTrackerMetrics =
+      trackerStats !== undefined &&
+      (trackerStats.pixelsStripped > 0 ||
+        trackerStats.paramsStripped > 0 ||
+        trackerStats.redirectsUnwrapped > 0 ||
+        trackerStats.linksCleaned > 0);
+
+    if (!hasTrackerMetrics) {
+      await this.db
+        .prepare(
+          "UPDATE aliases SET inbound_count = inbound_count + 1, last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+        )
+        .bind(aliasId)
+        .run();
+      return;
+    }
+
+    const updateAliasStmt = this.db
       .prepare(
-        "UPDATE aliases SET inbound_count = inbound_count + 1, last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+        `UPDATE aliases
+         SET inbound_count = inbound_count + 1,
+             pixels_stripped_count = pixels_stripped_count + ?,
+             links_cleaned_count = links_cleaned_count + ?,
+             last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?`,
       )
-      .bind(aliasId)
-      .run();
+      .bind(trackerStats.pixelsStripped, trackerStats.linksCleaned, aliasId);
+
+    const updateStatsStmt = this.db
+      .prepare(
+        `INSERT INTO tracker_stats (id, emails_cleaned, pixels_stripped, params_stripped, redirects_unwrapped, updated_at)
+         VALUES (1, 1, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT(id) DO UPDATE SET
+           emails_cleaned = tracker_stats.emails_cleaned + 1,
+           pixels_stripped = tracker_stats.pixels_stripped + excluded.pixels_stripped,
+           params_stripped = tracker_stats.params_stripped + excluded.params_stripped,
+           redirects_unwrapped = tracker_stats.redirects_unwrapped + excluded.redirects_unwrapped,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(
+        trackerStats.pixelsStripped,
+        trackerStats.paramsStripped,
+        trackerStats.redirectsUnwrapped,
+      );
+
+    await this.db.batch([updateAliasStmt, updateStatsStmt]);
   }
 
   /**
@@ -409,6 +462,8 @@ export class FreelayRepository {
           a.source_hostname AS a_source_hostname,
           a.inbound_count AS a_inbound_count,
           a.outbound_count AS a_outbound_count,
+          a.pixels_stripped_count AS a_pixels_stripped_count,
+          a.links_cleaned_count AS a_links_cleaned_count,
           a.last_used_at AS a_last_used_at,
           a.created_at AS a_created_at
         FROM reverse_aliases ra
@@ -443,6 +498,8 @@ export class FreelayRepository {
         source_hostname: row.a_source_hostname,
         inbound_count: Number(row.a_inbound_count),
         outbound_count: Number(row.a_outbound_count),
+        pixels_stripped_count: Number(row.a_pixels_stripped_count ?? 0),
+        links_cleaned_count: Number(row.a_links_cleaned_count ?? 0),
         last_used_at: row.a_last_used_at ?? null,
         created_at: row.a_created_at,
       },
@@ -623,6 +680,74 @@ export class FreelayRepository {
   }
 
   /**
+   * Returns the live tracker stripping mode from D1 `settings`, falling back to `defaultMode`.
+   */
+  async getTrackerStrippingMode(
+    defaultMode: TrackerStrippingMode,
+  ): Promise<TrackerStrippingMode> {
+    const row = await this.db
+      .prepare("SELECT value FROM settings WHERE key = 'tracker_stripping_mode'")
+      .first<{ value: string }>();
+    return parseTrackerStrippingMode(row?.value, defaultMode);
+  }
+
+  /**
+   * Persists the active tracker stripping mode in D1 `settings`.
+   */
+  async setTrackerStrippingMode(
+    mode: TrackerStrippingMode,
+  ): Promise<TrackerStrippingMode> {
+    await this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at)
+         VALUES ('tracker_stripping_mode', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(mode)
+      .run();
+    return mode;
+  }
+
+  /**
+   * Reads the live tracker protection mode and lifetime aggregate counters in a single batch.
+   */
+  async getTrackerProtectionConfig(
+    defaultMode: TrackerStrippingMode,
+  ): Promise<TrackerProtectionConfig> {
+    const modeStmt = this.db.prepare(
+      "SELECT value FROM settings WHERE key = 'tracker_stripping_mode'",
+    );
+    const statsStmt = this.db.prepare(
+      "SELECT emails_cleaned, pixels_stripped, params_stripped, redirects_unwrapped, updated_at FROM tracker_stats WHERE id = 1",
+    );
+
+    const [modeRes, statsRes] = await this.db.batch([modeStmt, statsStmt]);
+    const modeRow = modeRes.results[0] as { value: string } | undefined;
+    const statsRow = statsRes.results[0] as
+      | {
+          emails_cleaned: number;
+          pixels_stripped: number;
+          params_stripped: number;
+          redirects_unwrapped: number;
+          updated_at: string | null;
+        }
+      | undefined;
+
+    return {
+      mode: parseTrackerStrippingMode(modeRow?.value, defaultMode),
+      stats: {
+        emails_cleaned: Number(statsRow?.emails_cleaned ?? 0),
+        pixels_stripped: Number(statsRow?.pixels_stripped ?? 0),
+        params_stripped: Number(statsRow?.params_stripped ?? 0),
+        redirects_unwrapped: Number(statsRow?.redirects_unwrapped ?? 0),
+        updated_at: statsRow?.updated_at ?? null,
+      },
+    };
+  }
+
+  /**
    * Returns the live catch-all mode from D1 `settings`, falling back to `defaultMode`.
    */
   async getCatchAllMode(defaultMode: CatchAllMode): Promise<CatchAllMode> {
@@ -793,6 +918,8 @@ function mapAliasRow(row: AliasRow): AliasRecord {
     source_hostname: row.source_hostname,
     inbound_count: Number(row.inbound_count),
     outbound_count: Number(row.outbound_count),
+    pixels_stripped_count: Number(row.pixels_stripped_count ?? 0),
+    links_cleaned_count: Number(row.links_cleaned_count ?? 0),
     last_used_at: row.last_used_at ?? null,
     created_at: row.created_at,
   };
@@ -825,6 +952,16 @@ function parseCatchAllMode(
   fallback: CatchAllMode,
 ): CatchAllMode {
   if (raw === "disabled" || raw === "rules" || raw === "all") {
+    return raw;
+  }
+  return fallback;
+}
+
+function parseTrackerStrippingMode(
+  raw: string | undefined,
+  fallback: TrackerStrippingMode,
+): TrackerStrippingMode {
+  if (raw === "disabled" || raw === "pixels_only" || raw === "full") {
     return raw;
   }
   return fallback;

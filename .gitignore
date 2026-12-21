@@ -4,9 +4,12 @@ node_modules/
 .env
 .env.*
 !.dev.vars.example
+!.env.admin.example
 .wrangler/
 dist/
 .DS_Store
 *.local
 wrangler.local.jsonc
 wrangler.*.local.jsonc
+deploy/docker-compose.traefik.yml
+deploy/docker-compose.*.local.yml

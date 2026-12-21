@@ -1,5 +1,6 @@
-import { env, exports } from "cloudflare:workers";
+import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { adminFetch } from "./admin-helper";
 
 const BASE_URL = "https://freelay.example.com";
 
@@ -14,7 +15,7 @@ function getAdminKey(): string {
 describe("Bitwarden-compatible alias creation API", () => {
   describe("SimpleLogin (POST /api/alias/random/new)", () => {
     it("extracts brand from query ?hostname=https://auth.netflix.com/login and accepts Authentication: <email>:<key>", async () => {
-      const res = await exports.default.fetch(
+      const res = await adminFetch(
         `${BASE_URL}/api/alias/random/new?hostname=${encodeURIComponent("https://auth.netflix.com/login")}`,
         {
           method: "POST",
@@ -50,7 +51,7 @@ describe("Bitwarden-compatible alias creation API", () => {
     });
 
     it("strips multi-part public suffixes such as https://id.bbc.co.uk -> bbc.*", async () => {
-      const res = await exports.default.fetch(
+      const res = await adminFetch(
         `${BASE_URL}/api/alias/random/new?hostname=${encodeURIComponent("https://id.bbc.co.uk")}`,
         {
           method: "POST",
@@ -66,7 +67,7 @@ describe("Bitwarden-compatible alias creation API", () => {
     });
 
     it("extracts brand from JSON body hostname and androidapp:// URIs", async () => {
-      const webRes = await exports.default.fetch(`${BASE_URL}/api/alias/random/new`, {
+      const webRes = await adminFetch(`${BASE_URL}/api/alias/random/new`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,
@@ -82,7 +83,7 @@ describe("Bitwarden-compatible alias creation API", () => {
       const webJson = (await webRes.json()) as { email: string };
       expect(webJson.email).toMatch(/^github\.[a-z0-9]{6}@mail\.example\.com$/);
 
-      const androidRes = await exports.default.fetch(`${BASE_URL}/api/alias/random/new`, {
+      const androidRes = await adminFetch(`${BASE_URL}/api/alias/random/new`, {
         method: "POST",
         headers: {
           Authentication: `user@example.org:${getBitwardenKey()}`,
@@ -100,7 +101,7 @@ describe("Bitwarden-compatible alias creation API", () => {
     });
 
     it("falls back to note Website: extraction while ignoring localhost, IPs, and arbitrary prose", async () => {
-      const websiteNoteRes = await exports.default.fetch(`${BASE_URL}/api/alias/random/new`, {
+      const websiteNoteRes = await adminFetch(`${BASE_URL}/api/alias/random/new`, {
         method: "POST",
         headers: {
           Authentication: getBitwardenKey(),
@@ -121,7 +122,7 @@ describe("Bitwarden-compatible alias creation API", () => {
         "Website: http://[::1]:8000",
         "Just some prose words without any website url",
       ]) {
-        const res = await exports.default.fetch(`${BASE_URL}/api/alias/random/new`, {
+        const res = await adminFetch(`${BASE_URL}/api/alias/random/new`, {
           method: "POST",
           headers: {
             Authentication: getBitwardenKey(),
@@ -137,7 +138,7 @@ describe("Bitwarden-compatible alias creation API", () => {
     });
 
     it("tolerates empty body and missing Content-Type", async () => {
-      const res = await exports.default.fetch(`${BASE_URL}/api/alias/random/new`, {
+      const res = await adminFetch(`${BASE_URL}/api/alias/random/new`, {
         method: "POST",
         headers: {
           Authentication: getBitwardenKey(),
@@ -154,7 +155,7 @@ describe("Bitwarden-compatible alias creation API", () => {
 
   describe("addy.io (POST /api/v1/aliases)", () => {
     it("creates random aliases with Authorization: Bearer and returns email, alias, and aliased_email", async () => {
-      const res = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const res = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,
@@ -191,7 +192,7 @@ describe("Bitwarden-compatible alias creation API", () => {
     });
 
     it("supports custom format, enforces 409 on custom collision, and suffixes non-custom local_part collisions", async () => {
-      const customRes = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const customRes = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,
@@ -214,7 +215,7 @@ describe("Bitwarden-compatible alias creation API", () => {
       expect(customJson.data.local_part).toBe("acme.shop");
 
       // Collision with format: "custom" returns 409
-      const collisionRes = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const collisionRes = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,
@@ -228,7 +229,7 @@ describe("Bitwarden-compatible alias creation API", () => {
       expect(collisionRes.status).toBe(409);
 
       // Collision with format !== "custom" appends a 6-char random suffix
-      const suffixedRes = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const suffixedRes = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,
@@ -249,7 +250,7 @@ describe("Bitwarden-compatible alias creation API", () => {
     });
 
     it("rejects mismatched domain and invalid or reserved local_part with 422", async () => {
-      const wrongDomain = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const wrongDomain = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,
@@ -264,7 +265,7 @@ describe("Bitwarden-compatible alias creation API", () => {
       expect(wrongDomain.status).toBe(422);
 
       for (const badLocalPart of ["ra_forged", "postmaster", ".leadingdot", "bad..dots", ""]) {
-        const badRes = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+        const badRes = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${getBitwardenKey()}`,
@@ -280,7 +281,7 @@ describe("Bitwarden-compatible alias creation API", () => {
     });
 
     it("also accepts ADMIN_API_KEY on Bitwarden endpoints", async () => {
-      const res = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const res = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getAdminKey()}`,
@@ -292,7 +293,7 @@ describe("Bitwarden-compatible alias creation API", () => {
 
     it("blocks BITWARDEN_API_KEY from clearing deleted-alias tombstones while allowing ADMIN_API_KEY", async () => {
       // Seed and delete an alias to create a tombstone in blocked_local_parts
-      const seedRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      const seedRes = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getAdminKey()}`,
@@ -303,14 +304,14 @@ describe("Bitwarden-compatible alias creation API", () => {
       expect(seedRes.status).toBe(201);
       const { alias } = (await seedRes.json()) as { alias: { id: string } };
 
-      const delRes = await exports.default.fetch(`${BASE_URL}/api/manage/aliases/${alias.id}`, {
+      const delRes = await adminFetch(`${BASE_URL}/api/manage/aliases/${alias.id}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${getAdminKey()}` },
       });
       expect(delRes.status).toBe(200);
 
       // 1. BITWARDEN_API_KEY with format: "custom" returns 409 and preserves tombstone
-      const customBlocked = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const customBlocked = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,
@@ -332,7 +333,7 @@ describe("Bitwarden-compatible alias creation API", () => {
       expect(tombstoneStillPresent?.local_part).toBe("tombstone.bw");
 
       // 2. BITWARDEN_API_KEY with non-custom format + local_part suffixes instead of clearing tombstone
-      const nonCustomBlocked = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const nonCustomBlocked = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,
@@ -358,7 +359,7 @@ describe("Bitwarden-compatible alias creation API", () => {
       expect(tombstoneAfterNonCustom?.local_part).toBe("tombstone.bw");
 
       // 3. ADMIN_API_KEY on /api/v1/aliases clears the tombstone and restores the alias
-      const adminRestore = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const adminRestore = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getAdminKey()}`,
@@ -384,7 +385,7 @@ describe("Bitwarden-compatible alias creation API", () => {
   describe("CORS, authentication failures & least-privilege key scoping", () => {
     it("serves CORS preflight OPTIONS on Bitwarden endpoints and omits wildcard CORS on /api/manage/*", async () => {
       for (const path of ["/api/alias/random/new", "/api/v1/aliases"]) {
-        const optRes = await exports.default.fetch(`${BASE_URL}${path}`, {
+        const optRes = await adminFetch(`${BASE_URL}${path}`, {
           method: "OPTIONS",
           headers: {
             Origin: "moz-extension://12345678-1234-1234-1234-1234567890ab",
@@ -400,13 +401,13 @@ describe("Bitwarden-compatible alias creation API", () => {
         expect(optRes.headers.get("Access-Control-Allow-Credentials")).toBeNull();
       }
 
-      const manageOptions = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      const manageOptions = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
         method: "OPTIONS",
         headers: { Origin: "https://evil.example.org" },
       });
       expect(manageOptions.headers.get("Access-Control-Allow-Origin")).toBeNull();
 
-      const manageGet = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      const manageGet = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
         method: "GET",
         headers: {
           Authorization: `Bearer ${getAdminKey()}`,
@@ -418,7 +419,7 @@ describe("Bitwarden-compatible alias creation API", () => {
     });
 
     it("returns 401 on missing or invalid API keys", async () => {
-      const missingRes = await exports.default.fetch(`${BASE_URL}/api/alias/random/new`, {
+      const missingRes = await adminFetch(`${BASE_URL}/api/alias/random/new`, {
         method: "POST",
         headers: {
           "CF-Connecting-IP": "198.51.100.11",
@@ -426,7 +427,7 @@ describe("Bitwarden-compatible alias creation API", () => {
       });
       expect(missingRes.status).toBe(401);
 
-      const badRes = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const badRes = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: "Bearer totally-wrong-key",
@@ -437,7 +438,7 @@ describe("Bitwarden-compatible alias creation API", () => {
     });
 
     it("rejects BITWARDEN_API_KEY with 403 Forbidden on /api/manage/* and /login", async () => {
-      const manageGet = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      const manageGet = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
         method: "GET",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,
@@ -446,7 +447,7 @@ describe("Bitwarden-compatible alias creation API", () => {
       });
       expect(manageGet.status).toBe(403);
 
-      const managePost = await exports.default.fetch(`${BASE_URL}/api/manage/aliases`, {
+      const managePost = await adminFetch(`${BASE_URL}/api/manage/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,
@@ -457,7 +458,7 @@ describe("Bitwarden-compatible alias creation API", () => {
       });
       expect(managePost.status).toBe(403);
 
-      const loginRes = await exports.default.fetch(`${BASE_URL}/login`, {
+      const loginRes = await adminFetch(`${BASE_URL}/login`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -474,7 +475,7 @@ describe("Bitwarden-compatible alias creation API", () => {
 
       // 30 requests across different IIDs in the same /64 exhaust ALIAS_LIMITER quota
       for (let i = 0; i < 30; i += 1) {
-        const res = await exports.default.fetch(`${BASE_URL}/api/alias/random/new`, {
+        const res = await adminFetch(`${BASE_URL}/api/alias/random/new`, {
           method: "POST",
           headers: {
             Authentication: getBitwardenKey(),
@@ -484,7 +485,7 @@ describe("Bitwarden-compatible alias creation API", () => {
         expect(res.status).toBe(201);
       }
 
-      const limitedRes = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const limitedRes = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,
@@ -501,7 +502,7 @@ describe("Bitwarden-compatible alias creation API", () => {
         note: "a".repeat(16_500),
       });
 
-      const resSimpleLogin = await exports.default.fetch(`${BASE_URL}/api/alias/random/new`, {
+      const resSimpleLogin = await adminFetch(`${BASE_URL}/api/alias/random/new`, {
         method: "POST",
         headers: {
           Authentication: getBitwardenKey(),
@@ -512,7 +513,7 @@ describe("Bitwarden-compatible alias creation API", () => {
       });
       expect(resSimpleLogin.status).toBe(413);
 
-      const resAddy = await exports.default.fetch(`${BASE_URL}/api/v1/aliases`, {
+      const resAddy = await adminFetch(`${BASE_URL}/api/v1/aliases`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${getBitwardenKey()}`,

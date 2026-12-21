@@ -186,6 +186,29 @@ button[aria-pressed="true"] {
   grid-template-columns: repeat(3, 1fr);
   gap: 6px;
 }
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+.stat-tile {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.stat-value {
+  font-size: 1.25rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.stat-label {
+  font-size: 0.76rem;
+  color: var(--muted);
+}
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   word-break: break-all;
@@ -279,6 +302,12 @@ const DASHBOARD_SCRIPT = `
   const aliasListEl = document.getElementById("alias-list");
   const loadMoreBtn = document.getElementById("load-more-aliases");
   const catchAllModeBtns = document.querySelectorAll("[data-catchall-mode]");
+  const trackerModeBtns = document.querySelectorAll("[data-tracker-mode]");
+  const trackerModePillEl = document.getElementById("tracker-mode-pill");
+  const statPixelsEl = document.getElementById("stat-pixels");
+  const statParamsEl = document.getElementById("stat-params");
+  const statRedirectsEl = document.getElementById("stat-redirects");
+  const statEmailsCleanedEl = document.getElementById("stat-emails-cleaned");
   const ruleForm = document.getElementById("rule-form");
   const rulePatternInput = document.getElementById("rule-pattern");
   const ruleNoteInput = document.getElementById("rule-note");
@@ -449,6 +478,12 @@ const DASHBOARD_SCRIPT = `
       }
       badges.appendChild(makePill("in: " + alias.inbound_count));
       badges.appendChild(makePill("out: " + alias.outbound_count));
+      if (Number(alias.pixels_stripped_count || 0) > 0) {
+        badges.appendChild(makePill("pixels: " + alias.pixels_stripped_count));
+      }
+      if (Number(alias.links_cleaned_count || 0) > 0) {
+        badges.appendChild(makePill("links: " + alias.links_cleaned_count));
+      }
 
       const noteRow = document.createElement("div");
       noteRow.className = "row";
@@ -585,7 +620,24 @@ const DASHBOARD_SCRIPT = `
   }
 
   function renderCatchAll(config) {
-    for (const btn of catchAllModeBtns) {
+    for (const btn of trackerModeBtns) {
+    btn.addEventListener("click", async () => {
+      const mode = btn.getAttribute("data-tracker-mode");
+      if (!mode) return;
+      try {
+        const updated = await apiJson("/api/manage/tracker-protection", {
+          method: "PUT",
+          body: JSON.stringify({ mode }),
+        });
+        renderTrackerProtection(updated);
+        showToast("Tracker protection: " + updated.mode.replace("_", " "));
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
+  for (const btn of catchAllModeBtns) {
       const mode = btn.getAttribute("data-catchall-mode");
       btn.setAttribute("aria-pressed", mode === config.mode ? "true" : "false");
     }
@@ -732,6 +784,38 @@ const DASHBOARD_SCRIPT = `
     }
   }
 
+  function renderTrackerProtection(config) {
+    const modeLabels = {
+      disabled: "Off",
+      pixels_only: "Pixels Only",
+      full: "Full Protection",
+    };
+    const mode = config && config.mode ? config.mode : "full";
+    for (const btn of trackerModeBtns) {
+      const btnMode = btn.getAttribute("data-tracker-mode");
+      btn.setAttribute("aria-pressed", btnMode === mode ? "true" : "false");
+    }
+    if (trackerModePillEl) {
+      trackerModePillEl.textContent = modeLabels[mode] || mode;
+      trackerModePillEl.className = mode === "disabled" ? "pill muted" : "pill ok";
+    }
+    const stats = (config && config.stats) || {};
+    if (statPixelsEl) statPixelsEl.textContent = String(Number(stats.pixels_stripped || 0));
+    if (statParamsEl) statParamsEl.textContent = String(Number(stats.params_stripped || 0));
+    if (statRedirectsEl) statRedirectsEl.textContent = String(Number(stats.redirects_unwrapped || 0));
+    if (statEmailsCleanedEl) statEmailsCleanedEl.textContent = String(Number(stats.emails_cleaned || 0));
+  }
+
+  async function loadTrackerProtection() {
+    if (!trackerModeBtns.length && !statPixelsEl) return;
+    try {
+      const config = await apiJson("/api/manage/tracker-protection", { method: "GET" });
+      renderTrackerProtection(config);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
   async function loadCatchAll() {
     if (!rulesListEl && !blockedListEl) return;
     try {
@@ -829,6 +913,23 @@ const DASHBOARD_SCRIPT = `
     });
   }
 
+  for (const btn of trackerModeBtns) {
+    btn.addEventListener("click", async () => {
+      const mode = btn.getAttribute("data-tracker-mode");
+      if (!mode) return;
+      try {
+        const updated = await apiJson("/api/manage/tracker-protection", {
+          method: "PUT",
+          body: JSON.stringify({ mode }),
+        });
+        renderTrackerProtection(updated);
+        showToast("Tracker protection: " + updated.mode.replace("_", " "));
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
   for (const btn of catchAllModeBtns) {
     btn.addEventListener("click", async () => {
       const mode = btn.getAttribute("data-catchall-mode");
@@ -879,6 +980,7 @@ const DASHBOARD_SCRIPT = `
     refreshBtn.addEventListener("click", () => {
       loadAliases(false);
       loadCatchAll();
+      loadTrackerProtection();
     });
   }
 
@@ -888,25 +990,293 @@ const DASHBOARD_SCRIPT = `
     });
   }
 
+  const passkeyForm = document.getElementById("passkey-add-form");
+  const passkeyLabelInput = document.getElementById("passkey-label");
+  const passkeysListEl = document.getElementById("passkeys-list");
+
+  function b64urlToBuf(str) {
+    const pad = "=".repeat((4 - (str.length % 4)) % 4);
+    const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  }
+
+  function bufToB64url(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+  }
+
+  async function loadPasskeys() {
+    if (!passkeysListEl) return;
+    try {
+      const data = await apiJson("/api/manage/passkeys", { method: "GET" });
+      const items = data.passkeys || [];
+      passkeysListEl.replaceChildren();
+      if (!items.length) {
+        const empty = document.createElement("p");
+        empty.className = "sub";
+        empty.textContent = "No passkeys registered.";
+        passkeysListEl.appendChild(empty);
+        return;
+      }
+      for (const pk of items) {
+        const row = document.createElement("div");
+        row.className = "contact-item";
+        const info = document.createElement("div");
+        info.className = "col";
+        const title = document.createElement("strong");
+        title.textContent = pk.label || "Passkey";
+        const meta = document.createElement("span");
+        meta.className = "sub";
+        meta.textContent =
+          (pk.backed_up ? "Synced passkey" : pk.device_type) +
+          (pk.last_used_at ? " • Last used " + pk.last_used_at.slice(0, 10) : " • Added " + pk.created_at.slice(0, 10));
+        info.appendChild(title);
+        info.appendChild(meta);
+        row.appendChild(info);
+
+        if (items.length > 1) {
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "sm danger";
+          delBtn.textContent = "Remove";
+          delBtn.addEventListener("click", async () => {
+            if (!confirm("Remove passkey '" + (pk.label || "Passkey") + "'?")) return;
+            try {
+              await apiJson("/api/manage/passkeys/" + encodeURIComponent(pk.id), {
+                method: "DELETE",
+              });
+              showToast("Passkey removed");
+              await loadPasskeys();
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
+          row.appendChild(delBtn);
+        }
+        passkeysListEl.appendChild(row);
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  if (passkeyForm) {
+    passkeyForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!window.PublicKeyCredential) {
+        showToast("WebAuthn Passkeys are not supported in this browser");
+        return;
+      }
+      try {
+        const start = await apiJson("/api/auth/passkey/register/options", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        const opts = start.options;
+        const publicKey = {
+          ...opts,
+          challenge: b64urlToBuf(opts.challenge),
+          user: { ...opts.user, id: b64urlToBuf(opts.user.id) },
+          excludeCredentials: (opts.excludeCredentials || []).map((cred) => ({
+            ...cred,
+            id: b64urlToBuf(cred.id),
+          })),
+        };
+        const cred = await navigator.credentials.create({ publicKey });
+        if (!cred) throw new Error("Passkey registration cancelled");
+        const att = cred.response;
+        const payload = {
+          challengeId: start.challengeId,
+          label: passkeyLabelInput ? passkeyLabelInput.value.trim() : "",
+          response: {
+            id: cred.id,
+            rawId: bufToB64url(cred.rawId),
+            type: cred.type,
+            clientExtensionResults: cred.getClientExtensionResults(),
+            authenticatorAttachment: cred.authenticatorAttachment || undefined,
+            response: {
+              clientDataJSON: bufToB64url(att.clientDataJSON),
+              attestationObject: bufToB64url(att.attestationObject),
+              transports: typeof att.getTransports === "function" ? att.getTransports() : [],
+            },
+          },
+        };
+        await apiJson("/api/auth/passkey/register/verify", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (passkeyLabelInput) passkeyLabelInput.value = "";
+        showToast("Passkey registered");
+        await loadPasskeys();
+      } catch (err) {
+        showToast(err.message || "Passkey registration failed");
+      }
+    });
+  }
+
   if (aliasListEl) {
     loadAliases(false);
     loadCatchAll();
+    loadTrackerProtection();
+    loadPasskeys();
+  }
+})();
+`;
+
+const PASSKEY_LOGIN_SCRIPT = `
+(() => {
+  const statusEl = document.getElementById("passkey-status");
+  const signInBtn = document.getElementById("passkey-signin-btn");
+  const registerForm = document.getElementById("passkey-bootstrap-form");
+  const labelInput = document.getElementById("passkey-bootstrap-label");
+
+  function setStatus(msg, isError) {
+    if (!statusEl) return;
+    statusEl.textContent = msg;
+    statusEl.classList.remove("hidden");
+    statusEl.style.color = isError ? "var(--danger)" : "var(--muted)";
+  }
+
+  function b64urlToBuf(str) {
+    const pad = "=".repeat((4 - (str.length % 4)) % 4);
+    const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  }
+
+  function bufToB64url(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+  }
+
+  async function postJson(url, body) {
+    const res = await fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("Request failed (" + res.status + ")"));
+    return data;
+  }
+
+  if (signInBtn) {
+    signInBtn.addEventListener("click", async () => {
+      if (!window.PublicKeyCredential) {
+        setStatus("WebAuthn Passkeys are not supported in this browser.", true);
+        return;
+      }
+      signInBtn.disabled = true;
+      setStatus("Waiting for passkey...", false);
+      try {
+        const start = await postJson("/api/auth/passkey/login/options", {});
+        const opts = start.options;
+        const publicKey = {
+          ...opts,
+          challenge: b64urlToBuf(opts.challenge),
+          allowCredentials: (opts.allowCredentials || []).map((cred) => ({
+            ...cred,
+            id: b64urlToBuf(cred.id),
+          })),
+        };
+        const assertion = await navigator.credentials.get({ publicKey });
+        if (!assertion) throw new Error("Passkey sign-in cancelled");
+        const resp = assertion.response;
+        await postJson("/api/auth/passkey/login/verify", {
+          challengeId: start.challengeId,
+          response: {
+            id: assertion.id,
+            rawId: bufToB64url(assertion.rawId),
+            type: assertion.type,
+            clientExtensionResults: assertion.getClientExtensionResults(),
+            authenticatorAttachment: assertion.authenticatorAttachment || undefined,
+            response: {
+              clientDataJSON: bufToB64url(resp.clientDataJSON),
+              authenticatorData: bufToB64url(resp.authenticatorData),
+              signature: bufToB64url(resp.signature),
+              userHandle: resp.userHandle ? bufToB64url(resp.userHandle) : undefined,
+            },
+          },
+        });
+        window.location.reload();
+      } catch (err) {
+        setStatus(err.message || "Passkey sign-in failed", true);
+        signInBtn.disabled = false;
+      }
+    });
+  }
+
+  if (registerForm) {
+    registerForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!window.PublicKeyCredential) {
+        setStatus("WebAuthn Passkeys are not supported in this browser.", true);
+        return;
+      }
+      setStatus("Creating passkey...", false);
+      try {
+        const start = await postJson("/api/auth/passkey/register/options", {});
+        const opts = start.options;
+        const publicKey = {
+          ...opts,
+          challenge: b64urlToBuf(opts.challenge),
+          user: { ...opts.user, id: b64urlToBuf(opts.user.id) },
+          excludeCredentials: (opts.excludeCredentials || []).map((cred) => ({
+            ...cred,
+            id: b64urlToBuf(cred.id),
+          })),
+        };
+        const cred = await navigator.credentials.create({ publicKey });
+        if (!cred) throw new Error("Passkey registration cancelled");
+        const att = cred.response;
+        await postJson("/api/auth/passkey/register/verify", {
+          challengeId: start.challengeId,
+          label: labelInput ? labelInput.value.trim() : "",
+          response: {
+            id: cred.id,
+            rawId: bufToB64url(cred.rawId),
+            type: cred.type,
+            clientExtensionResults: cred.getClientExtensionResults(),
+            authenticatorAttachment: cred.authenticatorAttachment || undefined,
+            response: {
+              clientDataJSON: bufToB64url(att.clientDataJSON),
+              attestationObject: bufToB64url(att.attestationObject),
+              transports: typeof att.getTransports === "function" ? att.getTransports() : [],
+            },
+          },
+        });
+        window.location.reload();
+      } catch (err) {
+        setStatus(err.message || "Passkey registration failed", true);
+      }
+    });
   }
 })();
 `;
 
 /**
- * Renders the mobile-first, CSP-nonced `freelay` dashboard or login gate HTML page.
+ * Renders the mobile-first, CSP-nonced `freelay` dashboard or Passkey login gate HTML page.
  *
  * All dynamic DOM rendering in the client script uses `document.createElement` + `textContent`
  * and `addEventListener` inside a single nonced `<script>` block with zero inline event handlers.
  */
 export function renderDashboardHtml(opts: {
   authenticated: boolean;
+  hasPasskeys?: boolean;
+  tailscaleUser?: string | null;
   nonce: string;
   aliasDomain: string;
   publicBaseUrl: string | null;
 }): string {
+  const hasPasskeys = opts.hasPasskeys ?? true;
   if (!opts.authenticated) {
     const loginDoc = html`<!DOCTYPE html>
 <html lang="en">
@@ -922,23 +1292,32 @@ export function renderDashboardHtml(opts: {
       <div class="brand">
         <h1>freelay</h1>
         <span class="pill">@${opts.aliasDomain}</span>
+        ${opts.tailscaleUser ? html`<span class="pill ok">Tailscale: ${opts.tailscaleUser}</span>` : html``}
       </div>
     </header>
     <section class="card">
-      <h2>Admin Sign In</h2>
-      <p class="sub">Enter your ADMIN_API_KEY to manage aliases, reverse-aliases, and catch-all rules.</p>
-      <form method="POST" action="/login" class="col">
-        <input
-          type="password"
-          name="api_key"
-          placeholder="ADMIN_API_KEY"
-          required
-          autocomplete="current-password"
-        >
-        <button type="submit" class="primary">Sign In</button>
-      </form>
+      ${
+        hasPasskeys
+          ? html`<h2>Admin Sign In</h2>
+            <p class="sub">Verify with your registered WebAuthn Passkey (Touch ID, Face ID, or security key).</p>
+            <button id="passkey-signin-btn" type="button" class="primary">Sign In with Passkey</button>`
+          : html`<h2>First-Time Passkey Setup</h2>
+            <p class="sub">No passkeys are registered yet. Register your first WebAuthn Passkey on this Tailscale-protected admin instance.</p>
+            <form id="passkey-bootstrap-form" class="col">
+              <input
+                id="passkey-bootstrap-label"
+                type="text"
+                maxlength="80"
+                placeholder="Passkey label (e.g. MacBook Touch ID, iPhone)"
+                required
+              >
+              <button type="submit" class="primary">Register Passkey</button>
+            </form>`
+      }
+      <p id="passkey-status" class="sub hidden" role="status" aria-live="polite"></p>
     </section>
   </main>
+  <script nonce="${opts.nonce}">${raw(PASSKEY_LOGIN_SCRIPT)}</script>
 </body>
 </html>`;
     return String(loginDoc);
@@ -1018,6 +1397,41 @@ export function renderDashboardHtml(opts: {
     <section class="card">
       <details>
         <summary>
+          <span>Tracker Protection</span>
+          <span id="tracker-mode-pill" class="pill ok">Full Protection</span>
+        </summary>
+        <div class="col" style="margin-top: 12px;">
+          <p class="sub">Strips spy tracking pixels, CSS beacons, and URL tracking parameters before mail reaches your inbox. Zero email content is stored.</p>
+          <div class="segmented" role="group" aria-label="Tracker Protection Mode">
+            <button type="button" data-tracker-mode="disabled" aria-pressed="false">Off</button>
+            <button type="button" data-tracker-mode="pixels_only" aria-pressed="false">Pixels Only</button>
+            <button type="button" data-tracker-mode="full" aria-pressed="false">Full Protection</button>
+          </div>
+          <div class="stats-grid" aria-label="Tracker Protection Metrics">
+            <div class="stat-tile">
+              <span id="stat-pixels" class="stat-value">0</span>
+              <span class="stat-label">Spy Pixels Blocked</span>
+            </div>
+            <div class="stat-tile">
+              <span id="stat-params" class="stat-value">0</span>
+              <span class="stat-label">Params Stripped</span>
+            </div>
+            <div class="stat-tile">
+              <span id="stat-redirects" class="stat-value">0</span>
+              <span class="stat-label">Redirects Unwrapped</span>
+            </div>
+            <div class="stat-tile">
+              <span id="stat-emails-cleaned" class="stat-value">0</span>
+              <span class="stat-label">Emails Cleaned</span>
+            </div>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary>
           <span>Catch-All Control Panel</span>
           <span class="pill">Live Policy</span>
         </summary>
@@ -1052,6 +1466,29 @@ export function renderDashboardHtml(opts: {
             </summary>
             <div id="blocked-list" class="col" style="margin-top: 8px;"></div>
           </details>
+        </div>
+      </details>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary>
+          <span>Passkeys &amp; Security</span>
+          <span class="pill ok">WebAuthn</span>
+        </summary>
+        <div class="col" style="margin-top: 12px;">
+          <form id="passkey-add-form" class="row">
+            <input
+              id="passkey-label"
+              type="text"
+              maxlength="80"
+              placeholder="New passkey label (e.g. iPhone, YubiKey)"
+              class="grow"
+              required
+            >
+            <button type="submit" class="primary">Add Passkey</button>
+          </form>
+          <div id="passkeys-list" class="col"></div>
         </div>
       </details>
     </section>

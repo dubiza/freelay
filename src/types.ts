@@ -39,6 +39,32 @@ export type AuthScope = "admin" | "bitwarden";
 /** Runtime catch-all policy controlling how unknown `@ALIAS_DOMAIN` recipients are handled. */
 export type CatchAllMode = "disabled" | "rules" | "all";
 
+/** Runtime policy controlling inbound tracking-pixel and URL-tracker stripping. */
+export type TrackerStrippingMode = "disabled" | "pixels_only" | "full";
+
+/** Lifetime privacy-preserving aggregate counters stored in the single-row `tracker_stats` table. */
+export interface TrackerProtectionStats {
+  emails_cleaned: number;
+  pixels_stripped: number;
+  params_stripped: number;
+  redirects_unwrapped: number;
+  updated_at: string | null;
+}
+
+/** Combined tracker-protection configuration and lifetime metrics returned by the management API. */
+export interface TrackerProtectionConfig {
+  mode: TrackerStrippingMode;
+  stats: TrackerProtectionStats;
+}
+
+/** Per-message counts emitted by `stripEmailTrackers()` for telemetry and response headers. */
+export interface TrackerStripResultStats {
+  pixelsStripped: number;
+  paramsStripped: number;
+  redirectsUnwrapped: number;
+  linksCleaned: number;
+}
+
 /** Strategy for prefixing newly generated random aliases with a brand/hostname token. */
 export type AliasPrefixMode = "hostname" | "random";
 
@@ -70,6 +96,8 @@ export interface AliasRecord {
   source_hostname: string;
   inbound_count: number;
   outbound_count: number;
+  pixels_stripped_count: number;
+  links_cleaned_count: number;
   last_used_at: string | null;
   created_at: string;
 }
@@ -196,6 +224,7 @@ export interface AppConfig {
   aliasDomain: string;
   publicBaseUrl: string | null;
   defaultCatchAllMode: CatchAllMode;
+  defaultTrackerStrippingMode: TrackerStrippingMode;
   aliasPrefixMode: AliasPrefixMode;
   maxParseBytes: number;
   ownerEmail: string;

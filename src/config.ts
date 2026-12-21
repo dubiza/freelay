@@ -1,4 +1,9 @@
-import type { AliasPrefixMode, AppConfig, CatchAllMode } from "./types";
+import type {
+  AliasPrefixMode,
+  AppConfig,
+  CatchAllMode,
+  TrackerStrippingMode,
+} from "./types";
 
 const DEFAULT_MAX_PARSE_BYTES = 15_728_640;
 
@@ -118,6 +123,16 @@ export function parseConfig(env: Env): AppConfig {
       ? rawCatchAll
       : "disabled";
 
+  const rawTrackerMode = (env.DEFAULT_TRACKER_STRIPPING_MODE || "")
+    .trim()
+    .toLowerCase();
+  const defaultTrackerStrippingMode: TrackerStrippingMode =
+    rawTrackerMode === "disabled" ||
+    rawTrackerMode === "pixels_only" ||
+    rawTrackerMode === "full"
+      ? rawTrackerMode
+      : "full";
+
   const rawPrefixMode = (env.ALIAS_PREFIX_MODE || "").trim().toLowerCase();
   const aliasPrefixMode: AliasPrefixMode =
     rawPrefixMode === "random" || rawPrefixMode === "hostname"
@@ -154,6 +169,7 @@ export function parseConfig(env: Env): AppConfig {
     aliasDomain,
     publicBaseUrl: parsePublicBaseUrl(env.PUBLIC_BASE_URL),
     defaultCatchAllMode,
+    defaultTrackerStrippingMode,
     aliasPrefixMode,
     maxParseBytes,
     ownerEmail,

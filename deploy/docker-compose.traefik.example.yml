@@ -1,0 +1,42 @@
+# Example Traefik Docker Compose override for the private FreeLay admin server.
+# Copy to `deploy/docker-compose.traefik.yml` (gitignored) on your home server and replace
+# `freelay.example.com` with your real admin hostname. Never commit real hostnames or secrets.
+services:
+  freelay-admin:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.admin
+    container_name: freelay-admin
+    restart: unless-stopped
+    env_file:
+      - ../.env.admin
+    environment:
+      ADMIN_HOST: "0.0.0.0"
+      ALLOW_NON_LOOPBACK_BIND: "true"
+      ADMIN_PORT: "8787"
+      REQUIRE_TAILSCALE_IDENTITY: "false"
+      WEBAUTHN_RP_ID: "freelay.example.com"
+      WEBAUTHN_ORIGIN: "https://freelay.example.com"
+    networks:
+      - rproxy-net
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=rproxy-net"
+      - "traefik.http.routers.freelay.entrypoints=http"
+      - "traefik.http.routers.freelay.rule=Host(`freelay.example.com`)"
+      - "traefik.http.routers.freelay.middlewares=freelay-https-redirect"
+      - "traefik.http.middlewares.freelay-https-redirect.redirectscheme.scheme=https"
+      - "traefik.http.routers.freelay-secure.entrypoints=https"
+      - "traefik.http.routers.freelay-secure.rule=Host(`freelay.example.com`)"
+      - "traefik.http.routers.freelay-secure.tls=true"
+      - "traefik.http.routers.freelay-secure.tls.certresolver=cloudflare"
+      - "traefik.http.services.freelay.loadbalancer.server.port=8787"
+
+networks:
+  rproxy-net:
+    external: true

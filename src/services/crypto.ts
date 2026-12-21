@@ -12,11 +12,11 @@ const SESSION_HKDF_INFO = "freelay-session-key-v2";
 const UNSUB_HKDF_INFO = "freelay-unsub-key-v2";
 
 /**
- * Compares two strings in constant time by hashing both with SHA-256 and calling
- * `crypto.subtle.timingSafeEqual`.
+ * Compares two strings in constant time by hashing both with SHA-256 and comparing
+ * the fixed 32-byte digests without early exit.
  *
- * Hashing normalizes variable-length secrets to fixed 32-byte digests so neither
- * string length nor prefix similarity leaks over timing channels.
+ * Uses Cloudflare's `crypto.subtle.timingSafeEqual` when available and falls back to
+ * a constant-time XOR accumulator in standard Node.js Web Crypto runtimes.
  */
 export async function constantTimeEqual(a: string, b: string): Promise<boolean> {
   if (!a || !b) {
@@ -28,7 +28,17 @@ export async function constantTimeEqual(a: string, b: string): Promise<boolean> 
     crypto.subtle.digest("SHA-256", textEncoder.encode(b)),
   ]);
 
-  return crypto.subtle.timingSafeEqual(digestA, digestB);
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(digestA, digestB);
+  }
+
+  const bytesA = new Uint8Array(digestA);
+  const bytesB = new Uint8Array(digestB);
+  let diff = bytesA.length ^ bytesB.length;
+  for (let i = 0; i < bytesA.length; i++) {
+    diff |= bytesA[i] ^ bytesB[i];
+  }
+  return diff === 0;
 }
 
 /**
